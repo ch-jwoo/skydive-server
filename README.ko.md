@@ -2,7 +2,56 @@
 
 Windows에서 [Wangnov Skydive CLI v0.3.0](https://github.com/Wangnov/skydive-cli/releases/tag/v0.3.0)을 공유하는 세션 서버입니다. Python 3.10 이상 표준 라이브러리만 씁니다. upstream 수정, MCP, 서비스 설치와 자동 권한 상승은 없습니다.
 
-## 실행
+## Codex와 Claude Code에 설치하기
+
+[보안 안내](SECURITY.md)를 먼저 확인하세요. Windows 10 22H2 이상 x64, Python 3.10 이상, .NET Framework 4.8과 잠금이 풀린 Skydive 데스크톱이 필요합니다. macOS와 일반 Linux 서버는 지원하지 않습니다.
+
+1. Windows에서 [Skydive CLI v0.3.0](https://github.com/Wangnov/skydive-cli/releases/tag/v0.3.0)의 실행 파일을 검토하고 `$HOME/.local/bin/skydive.exe`에 둡니다. PowerShell에서 `Get-FileHash "$HOME/.local/bin/skydive.exe" -Algorithm SHA256`의 결과가 `3dc872ace7e9eaa71798fb88b631ae658bb73e66e996f807b3610a531729f5c1`와 일치하는지 확인합니다.
+2. [uv](https://docs.astral.sh/uv/getting-started/installation/)를 설치합니다. WSL에서 사용하려면 Windows와 WSL 양쪽에 uv가 필요합니다.
+3. 검토한 저장소에서 `apm.yml`과 `.apm/skills/skydive-server/SKILL.md`가 있는 루트로 이동합니다. 아래 예시는 APM 0.35.0 기준입니다. APM이 이미 있으면 설치 줄은 생략하세요. 사용자 전역 설치에는 절대 경로를 사용합니다. agent-global-config에서 이미 배포했다면 중복 설치할 필요가 없습니다.
+
+### Windows PowerShell
+
+```powershell
+uv tool install apm-cli==0.35.0
+apm --version
+apm install -g "$($PWD.Path)" --target codex,claude
+Test-Path "$HOME/.agents/skills/skydive-server/SKILL.md"
+Test-Path "$HOME/.claude/skills/skydive-server/SKILL.md"
+```
+
+마지막 두 줄이 모두 `True`이면 기본 경로에 설치된 것입니다.
+
+### WSL
+
+먼저 Windows PowerShell에서 `uv tool install apm-cli==0.35.0`으로 Windows용 Python 환경을 준비합니다. WSL에서 `uv.exe tool dir`와 `wslpath`를 사용할 수 있는지 확인한 뒤 WSL 저장소 루트에서 실행합니다.
+
+```sh
+uv tool install apm-cli==0.35.0
+apm --version
+apm install -g "$PWD" --target codex,claude
+ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKILL.md
+```
+
+두 파일 경로가 출력되면 새 Codex 또는 Claude Code 세션에서 “Skydive로 현재 창 제목만 한 번 확인해 줘”처럼 요청합니다. 실제 요청은 계정 사용량을 소모할 수 있습니다. 설치 자체는 서버를 시작하지 않습니다. 수동 확인은 Windows에서 `python -I ./skydive_server.py status`, WSL에서 `sh ./wsl-client.sh status`를 사용합니다. 꺼져 있으면 `status` 대신 `start`를 실행하고 Windows UAC를 직접 승인합니다.
+
+### [스킬 원문](.apm/skills/skydive-server/SKILL.md) 한국어 해석
+
+Windows와 WSL에서 화면을 조작할 때는 사용자가 다른 도구를 지정하지 않았다면 Computer Use보다 Skydive를 먼저 사용합니다.
+
+스킬 폴더에서 상태를 확인합니다.
+
+- WSL — `sh ./wsl-client.sh status`
+- Windows PowerShell — `& (Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe') -I ./skydive_server.py status`
+
+필요에 따라 위 명령의 `status`를 바꿔 실행합니다.
+
+1. 서버가 꺼져 있으면 `start`를 한 번 실행합니다. Windows UAC는 사용자가 승인합니다.
+2. `submit "요청 내용"`으로 한 번 제출하고 결과를 기다린 뒤 실제로 요청이 처리됐는지 확인합니다.
+3. 제출 전에 연결이 실패하면 원인을 알리고 허용된 Computer Use로 이어갑니다. 사용자가 도구를 제한하거나 접근을 거부했다면 그 결정을 따릅니다.
+4. 전송 여부가 불확실하면 ID가 있을 때 `result ID`를 조회하고 대상 상태를 확인합니다. 이미 실행됐을 수 있는 작업은 반복하지 않습니다.
+
+## 포그라운드에서 수동 실행
 
 Windows x64의 같은 사용자 계정에 검증한 skydive.exe를 홈의 .local/bin에 설치합니다. 공식 앱을 열고 민감한 창과 초안을 정리합니다. PowerShell 7에서 저장소 루트로 이동합니다. 아래 예시는 uv로 설치한 APM Python을 사용합니다.
 
@@ -95,9 +144,7 @@ run check-draft는 무해한 응답 테스트 한 건을 실행합니다. 빈 �
 
 SDK가 없거나 기록을 읽을 수 없으면 마지막 관측 시점(없으면 제출 시도)부터 약 3분 후 idle_timeout=true로 미확정 결과를 반환합니다. 긴 단일 명령처럼 중간 기록이 없는 작업도 해당합니다. 이는 앱 중지와 별개이며 대기열 15분 제한과 서버의 --idle-seconds 설정은 그대로입니다.
 
-## APM 패키지
-
-저장소 루트에서 `apm install -g . --target codex,claude`로 설치합니다. 설치 자체는 서버를 시작하지 않습니다. Windows와 WSL에서 화면 조작 시 Skydive를 우선하고 서버가 꺼져 있으면 한 번 시작합니다. UAC는 사용자가 승인합니다.
+## APM 패키지 관리
 
 사용 지침은 `.apm/skills/skydive-server/SKILL.md`에서 수정합니다. 서버 코드나 배포 파일을 수정하면 `python -B test_package.py --refresh`로 패키지 사본을 갱신하고 `python -B -m unittest discover`로 확인합니다.
 

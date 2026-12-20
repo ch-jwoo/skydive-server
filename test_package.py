@@ -18,7 +18,7 @@ class PackageTests(unittest.TestCase):
         for name in FILES:
             self.assertEqual((ROOT/name).read_bytes(), (SKILL/name).read_bytes(), name)
         text = (SKILL/'SKILL.md').read_text(encoding='utf8')
-        for rule in ('before computer use', 'run start once', 'FIFO', 'uncertain', 'Windows UAC'):
+        for rule in ('before computer use', 'run `start` once', 'submit "TASK"', 'result ID', 'uncertain', 'Windows UAC'):
             self.assertIn(rule, text)
 
 

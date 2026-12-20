@@ -15,6 +15,37 @@ This is an independent community project. It is unaffiliated with OpenAI and Wan
 - For guarded draft handling and standard input, install the Windows .NET Framework 4.8 SDK with x64 TlbImp and the Framework64 C# compiler. The launcher checks the bundled sources before building the adapter locally. No third-party Python packages are required.
 - WSL only requires interop, wslpath, Windows uv.exe on PATH and a Windows uv installation of apm-cli providing Python. Run `sh ./wsl-client.sh` followed by the same arguments as the Python entry point.
 
+## Install the Codex and Claude Code skill
+
+Use a reviewed checkout containing `apm.yml` and [SKILL.md](.apm/skills/skydive-server/SKILL.md). Run the commands from its root. Skip this installation if agent-global-config already manages the skill. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first. These examples use APM 0.35.0, which requires an absolute path for global installation. Skip the tool installation line if APM is already installed.
+
+Check the Windows CLI with `Get-FileHash "$HOME/.local/bin/skydive.exe" -Algorithm SHA256` in PowerShell. The expected SHA-256 is `3dc872ace7e9eaa71798fb88b631ae658bb73e66e996f807b3610a531729f5c1`.
+
+### Windows PowerShell
+
+```powershell
+uv tool install apm-cli==0.35.0
+apm --version
+apm install -g "$($PWD.Path)" --target codex,claude
+Test-Path "$HOME/.agents/skills/skydive-server/SKILL.md"
+Test-Path "$HOME/.claude/skills/skydive-server/SKILL.md"
+```
+
+Both checks should return `True` for the default directories.
+
+### WSL
+
+Install uv on both hosts. First run `uv tool install apm-cli==0.35.0` in Windows PowerShell to supply the Windows interpreter. Make sure WSL can run `uv.exe tool dir` and `wslpath`. In the WSL checkout run the following commands.
+
+```sh
+uv tool install apm-cli==0.35.0
+apm --version
+apm install -g "$PWD" --target codex,claude
+ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKILL.md
+```
+
+Both skill paths should appear. Installation leaves the server stopped if offline. Open a new Codex or Claude Code session and try “Use Skydive to read the current window title once.” A real task can consume account allowance. The skill tries Skydive before computer use and starts the server once if offline. Approve Windows UAC yourself. For manual checks in WSL use `sh ./wsl-client.sh status` or `sh ./wsl-client.sh start`.
+
 ## First run
 
 Start in a reviewed, clean release directory. Use a trusted Python interpreter. In a normal Windows PowerShell terminal:
@@ -88,9 +119,7 @@ increase or the submission attempt. Even a long silent command can return
 unconfirmed with idle_timeout=true. This neither cancels desktop work nor
 changes queue expiry or --idle-seconds.
 
-## APM package
-
-From a reviewed checkout use `apm install -g . --target codex,claude`. Installation does not launch the server. On Windows and WSL the skill prefers Skydive for desktop actions and starts it once if offline. The user approves Windows UAC.
+## Maintain the APM package
 
 Edit `.apm/skills/skydive-server/SKILL.md` here. Refresh packaged runtime copies with `python -B test_package.py --refresh` and run `python -B -m unittest discover` before release.
 
