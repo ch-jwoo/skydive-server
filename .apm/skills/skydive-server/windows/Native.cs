@@ -82,7 +82,14 @@ internal static class Native {
     internal static List<IntPtr> Windows(int pid) {
         var result=new List<IntPtr>();
         EnumWindows(delegate(IntPtr h,IntPtr arg){
-            if((pid==0 || Pid(h)==pid) && IsWindowVisible(h) && !IsIconic(h)) {
+            if((pid==0 || Pid(h)==pid) && IsWindowVisible(h)) {
+                // Keep an iconic taskbar proxy as evidence only. Client.Read
+                // never inspects or invokes controls on this window.
+                if(Class(h).StartsWith("OpenAI.Skydive.Taskbar.",StringComparison.Ordinal)) {
+                    result.Add(h);
+                    return true;
+                }
+                if(IsIconic(h)) return true;
                 int cloaked;
                 if(DwmGetWindowAttribute(h,14,out cloaked,4)!=0 || cloaked==0) result.Add(h);
             }

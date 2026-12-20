@@ -1,4 +1,6 @@
 import concurrent.futures
+from argparse import Namespace
+import json
 import secrets
 import threading
 import time
@@ -134,6 +136,35 @@ class Tests(unittest.TestCase):
         self.session.handle('result T1')
         self.assertIsNone(self.session.pending)
         self.assertEqual(self.calls.count(('run', 'hello')), 1)
+
+    def test_offline_probes(self):
+        with TemporaryDirectory() as tmp, patch.object(s, 'start') as start, patch.object(
+                s, 'request') as request, patch('builtins.print') as output:
+            path = Path(tmp)/'session'
+            args = Namespace(name=None, stdin=False, discard=None, idle_seconds=3600)
+            for action in ('status', 'list'):
+                args.action = action
+                path.unlink(missing_ok=True)
+                for reason in ('No session key', 'Connection refused'):
+                    request.side_effect = ConnectionRefusedError()
+                    self.assertEqual(s.client(path, args), 2)
+                    reply = json.loads(output.call_args.args[0])
+                    self.assertEqual(reply['state'], 'offline')
+                    self.assertIn(reason, reply['hint'])
+                    path.write_bytes(bytes(32))
+                for error in (TimeoutError, PermissionError, ValueError):
+                    request.side_effect = error()
+                    with self.assertRaises(error):
+                        s.client(path, args)
+            start.assert_not_called()
+            request.side_effect = ConnectionRefusedError()
+            for action in ('submit', 'start'):
+                args.action = action
+                request.reset_mock()
+                with self.assertRaises(ConnectionRefusedError):
+                    s.client(path, args)
+                request.assert_called_once()
+            start.assert_called_once()
 
     def test_clients_do_not_elevate(self):
         with patch.object(s, 'elevate') as launch:

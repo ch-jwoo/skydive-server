@@ -138,7 +138,7 @@ def cli(*args):
 
 
 def adapter(digest, action, ticket, text=''):
-    if not re.fullmatch('[a-f0-9]{64}', digest) or (action != 'prepare' and not re.fullmatch('ZK[0-9]{6}', ticket)):
+    if not re.fullmatch('[a-f0-9]{64}', digest) or (action not in ('prepare', 'inspect', 'activate', 'expand') and not re.fullmatch('ZK[0-9]{6}', ticket)):
         raise ValueError('Invalid adapter or ticket')
     exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(digest+'.exe')
     with verified(exe, digest):
@@ -176,6 +176,17 @@ class Dispatch:
         except (OSError, ValueError, subprocess.SubprocessError):
             return dict(state='unconfirmed', id=ticket, reason='dispatch_error')
 
+    def panel(self, action):
+        try:
+            code = self.ui(self.digest, action, '-')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 'inspection_failed'
+        if code in ('active', 'working'):
+            return 'busy'
+        if (action, code) in (('activate', 'activated'), ('expand', 'expanded')):
+            return code
+        return code if code in HINTS else 'inspection_failed'
+
     def progress(self, ticket):
         try:
             value = self.ui(self.digest, 'progress', ticket)
@@ -193,12 +204,65 @@ class Dispatch:
 
 
 def ready(status, guarded=False):
-    if status.get('result_store') is not True:
+    if (status.get('result_store') is not True or status.get('ui_access') is False
+            or status.get('composer') is False or status.get('state') not in (None, 'idle')):
         return False
     if status.get('draft') is False:
         return status.get('ready') is True
     return (guarded and status.get('draft') is True and status.get('state') == 'idle'
             and status.get('ui_access') is True)
+
+
+HINTS = {
+    'taskbar_only': '작업 표시줄용 창만 보입니다. 시작 메뉴에서 Skydive를 다시 여세요.',
+    'panel_collapsed': '펼치기 버튼만 보입니다. Control computer를 펼치세요.',
+    'composer_missing': '입력창과 펼치기 버튼을 찾지 못했습니다. Control computer를 열고 앱 버전을 확인하세요.',
+    'unrecognized_editor': '다른 입력란만 보입니다. UI 변경 가능성이 있습니다. Control computer 입력창과 앱 버전을 확인하세요.',
+    'ambiguous_controls': '대상 컨트롤이 여러 개입니다. Skydive 작업 창을 하나만 남기세요.',
+    'incomplete_tree': 'UI 탐색이 불완전합니다. 창이 안정된 뒤 status로 확인하세요.',
+    'window_missing': '보이는 작업 창이 없습니다. Skydive 창을 복원하세요.',
+    'readonly': '입력창이 비활성 상태입니다. 편집 가능해진 뒤 확인하세요.',
+    'editable': '입력창은 보이지만 CLI 준비 상태와 다릅니다. 잠시 뒤 status를 확인하세요.',
+    'desktop_locked': 'Windows 데스크톱 잠금을 해제하세요.',
+    'closed': 'Skydive 앱을 여세요.',
+    'setup_required': 'Skydive 초기 설정을 완료하세요.',
+    'access_denied': 'Skydive UI 접근 권한과 Windows 세션을 확인하세요.',
+    'store_unavailable': '결과 저장소를 확인할 수 없습니다. Skydive 계정과 저장소 접근 권한을 확인하세요.',
+    'draft_present': '기존 입력을 보호했습니다. 초안을 직접 확인하세요.',
+    'blocked': '미확정 작업이 있습니다. result ID와 대상 화면을 확인하고 재제출하지 마세요.',
+    'busy': '기존 작업이 끝날 때까지 기다리세요.',
+    'inspection_failed': 'UI 어댑터 상태를 확인할 수 없습니다. 설치 및 권한을 확인하세요.',
+    'adapter_missing': '자동 복구 어댑터가 없습니다. 직접 Control computer를 열고 SDK 설치를 확인하세요.',
+    'cannot_expand': '버튼을 자동으로 펼칠 수 없습니다. Control computer를 직접 여세요.',
+    'activation_failed': '창을 자동으로 열 수 없습니다. 시작 메뉴에서 Skydive를 여세요.',
+}
+RECOVERY_ACTION = {'taskbar_only': 'activate', 'panel_collapsed': 'expand'}
+TRANSIENT = set(RECOVERY_ACTION) | {
+    'composer_missing', 'incomplete_tree', 'editable', 'window_missing', 'readonly', 'unrecognized_editor',
+}
+
+
+def diagnosis(status, guarded):
+    state = status.get('state')
+    if state in ('working', 'active', 'busy'):
+        return 'busy'
+    if state in ('closed', 'setup_required', 'access_denied'):
+        return state
+    if status.get('ui_access') is False:
+        return 'access_denied'
+    if status.get('result_store') is not True:
+        return 'store_unavailable'
+    if ready(status, guarded):
+        return 'ready'
+    if status.get('draft') is True:
+        return 'draft_present'
+    if status.get('draft') is not False:
+        return 'inspection_failed'
+    if status.get('ui_access') is not True or state not in ('unknown', 'idle'):
+        return 'inspection_failed'
+    if not guarded:
+        return 'adapter_missing'
+    return 'inspect'
 
 
 class Session:
@@ -213,18 +277,48 @@ class Session:
         self.close_at = None
         self.stopping = False
 
-    def handle(self, command, *, wait_ready=None, before_send=None):
+    def preflight(self, mode='status', check=None, attempted=None):
+        deadline = time.monotonic() + 5
+        if attempted is None:
+            attempted = set()
+        while True:
+            status = self.invoke('status')
+            reason = 'blocked' if self.pending is not None else diagnosis(status, self.guarded)
+            if reason == 'inspect':
+                reason = self.invoke.panel('inspect')
+                if (reason in RECOVERY_ACTION and mode in ('prepare', 'submit')
+                        and status.get('composer') is False and reason not in attempted):
+                    if check and (refusal := check()):
+                        return refusal
+                    attempted.add(reason)
+                    outcome = self.invoke.panel(RECOVERY_ACTION[reason])
+                    if outcome in ('activated', 'expanded'):
+                        self.close_at = None
+                    else:
+                        reason = outcome
+            if attempted and status.get('draft') is True:
+                reason = 'draft_present'
+            result = dict(status, reason=reason, hint=HINTS.get(reason),
+                          blocked=self.pending is not None, can_submit=reason == 'ready',
+                          guarded=self.guarded, dynamic=True)
+            if attempted:
+                result['recovery_attempted'] = sorted(attempted)
+            retry = reason in TRANSIENT or (mode == 'wait' and reason == 'busy')
+            if mode == 'status' or not retry or time.monotonic() >= deadline:
+                return result
+            time.sleep(0.4)
+            if check and (refusal := check()):
+                return refusal
+
+    def handle(self, command, *, wait_ready=None, before_send=None, check=None):
         if command == 'stop':
             self.stopping = True
             return dict(state='stopping')
         if command == 'list':
             return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
-        if command == 'status':
+        if command in ('status', 'prepare', 'wait'):
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
-            status = self.invoke('status')
-            return dict(status, blocked=self.pending is not None, elevated=admin,
-                        can_submit=self.pending is None and ready(status, self.guarded),
-                        dynamic=True, guarded=self.guarded)
+            return dict(self.preflight(command, check), elevated=admin)
         if command.startswith('restore '):
             ticket = command[8:]
             if not self.guarded or not re.fullmatch('ZK[0-9]{6}', ticket):
@@ -250,14 +344,19 @@ class Session:
                     return dict(state='denied')
             if self.pending is not None:
                 return dict(state='blocked', id=self.pending)
-            status = self.invoke('status')
-            while not ready(status, self.guarded):
+            attempted = set()
+            while True:
+                status = self.preflight('submit', check, attempted)
+                if status.get('submitted') is False:
+                    return status
+                if status['can_submit']:
+                    break
                 if wait_ready is None or status.get('state') not in ('active', 'working'):
-                    return dict(state='not_ready', status=status)
+                    return dict(state='not_ready', submitted=False, status=status,
+                                reason=status['reason'], hint=status['hint'])
                 refusal = wait_ready()
                 if refusal:
                     return refusal
-                status = self.invoke('status')
             if before_send:
                 refusal = before_send()
                 if refusal:
@@ -268,6 +367,14 @@ class Session:
             result = self.invoke('probe' if probe else 'run', task)
             if result.get('state') == 'not_sent':
                 self.pending = None
+                result['submitted'] = False
+                result['hint'] = {
+                    'not_ready': '전송 직전 화면이 바뀌었습니다. status로 다시 확인하세요.',
+                    'not_empty': '입력창 상태가 바뀌었습니다. 기존 입력을 확인하세요.',
+                    'no_focus': '입력창 포커스를 확인하지 못했습니다. Skydive 창을 확인하세요.',
+                    'draft_changed': HINTS['draft_present'],
+                    'not_sent_restore_pending': '초안 복원이 보류됐습니다. 티켓과 현재 입력을 확인한 뒤 restore ID를 사용하세요.',
+                }.get(result.get('reason'), '전송하지 않았습니다. 티켓과 Skydive 입력창을 확인하세요.')
                 return result
             ticket = result.get('id')
             if not isinstance(ticket, str) or not re.fullmatch('[A-Za-z0-9_-]{1,64}', ticket):
@@ -415,10 +522,13 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 return dict(state='queue', **self.queue_info())
             if command == 'list':
                 return self.session.handle(command)
+            if command == 'wait':
+                self.changed.wait_for(lambda: self.session.stopping or not (self.active or self.waiting),
+                                      timeout=5)
             if self.session.stopping:
                 return dict(state='stopping', submitted=False)
-            if command == 'status' and (self.active or self.waiting):
-                return dict(state='busy', can_submit=False, dynamic=True,
+            if command in ('status', 'prepare', 'wait') and (self.active or self.waiting):
+                return dict(state='busy', reason='busy', hint=HINTS['busy'], can_submit=False, dynamic=True,
                             guarded=self.session.guarded, **self.queue_info())
             if not is_job and (self.active or self.waiting):
                 return dict(state='busy', **self.queue_info())
@@ -443,7 +553,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 self.changed.notify_all()
         try:
             if not is_job:
-                result = self.session.handle(command)
+                result = self.session.handle(command, check=lambda: self.refuse(sock, arrived))
                 if command == 'status':
                     with self.changed:
                         result.update(self.queue_info(), running=False,
@@ -451,7 +561,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                                       not self.session.stopping and len(self.waiting)<MAX_WAITING)
                 return result
             if self.session.pending is not None:
-                return dict(state='blocked', submitted=False, request_id=token)
+                return dict(state='blocked', submitted=False, request_id=token, hint=HINTS['blocked'])
             def wait_ready():
                 with self.changed:
                     if time.monotonic() - started >= RESULT_SECONDS:
@@ -463,7 +573,8 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 nonlocal started
                 started = time.monotonic()
                 return self.refuse(sock, arrived)
-            result = self.session.handle(command, wait_ready=wait_ready, before_send=before_send)
+            result = self.session.handle(command, wait_ready=wait_ready, before_send=before_send,
+                                         check=lambda: self.refuse(sock, arrived))
             # The CLI wait may finish before Skydive. Poll only this exact ticket.
             clock = ProgressClock(started)
             while (result.get('state') == 'unconfirmed' and result.get('id')
@@ -566,10 +677,10 @@ def sdk_available():
 
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
-    'Client.cs': 'f3d1b4cf871ce07c87857b90b09792f8e82eb9c4a064115b7d855c729620bcee',
-    'Dispatch.cs': '89c649d6c5ba489cb2b3020d19c8c72b8388d2782d9cc6df182125e3a8228bb9',
+    'Client.cs': '5239db9a44f65e3b9133299e5d6f6a24e674dd08dfc1b663183fb8ba2b05cd45',
+    'Dispatch.cs': '0fb9a0e1c8f4a5605435bb8a85d2d9db95ac9bc250e393c5fe72364b788f2ac1',
     'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
-    'Native.cs': 'f2637a64ffd4af406ddaabf7b01d9eb2c3ab5b59add3e846891c2da32799fd6b',
+    'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
     'TaskStore.cs': '320c104ce9b01c5de3b7aa2d5783a7b20bb0985099f5ff1f09abe1db672ff22f',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
     'build.py': 'b402bc0bdc2c0b4647a1ee1d4f8bb796683fc2d5b6773cba570e11bc5189d913',
@@ -660,6 +771,7 @@ def available_port():
 
 def start(path, discard=None, idle=3600):
     with startup_lock(path):
+        key = None
         if path.exists():
             check_session_file(path)
             key = path.read_bytes()
@@ -678,14 +790,17 @@ def start(path, discard=None, idle=3600):
         print('Local session key holders can request desktop actions.', file=sys.stderr)
         elevate(discard, idle)
         for _ in range(150):
-            if path.is_file() and path.stat().st_size == 32:
-                try:
-                    if request(path.read_bytes(), 'queue').get('state') == 'queue':
+            # The new listener binds before publishing its key. Never challenge
+            # it with the stale key or retry a genuine authentication failure.
+            try:
+                candidate = path.read_bytes()
+                if len(candidate) == 32 and candidate != key:
+                    if request(candidate, 'queue').get('state') == 'queue':
                         return 'started'
-                except (ConnectionRefusedError, PermissionError, FileNotFoundError):
-                    pass
-                except (ValueError, OSError, EOFError):
-                    raise SystemExit('Startup authentication failed. Check status and port 47826.') from None
+            except (ConnectionRefusedError, PermissionError, FileNotFoundError):
+                pass
+            except (ValueError, OSError, EOFError):
+                raise SystemExit('Startup authentication failed. Check status and port 47826.') from None
             time.sleep(0.1)
         raise SystemExit('Startup unconfirmed. Check status and port 47826 before retrying.')
 
@@ -699,7 +814,7 @@ def read_task(stream):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['start', 'stop', 'queue', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result', 'restore'])
+    parser.add_argument('action', choices=['start', 'stop', 'queue', 'background', 'serve', 'status', 'prepare', 'wait', 'list', 'run', 'submit', 'result', 'restore'])
     parser.add_argument('name', nargs='?')
     parser.add_argument('--stdin', action='store_true')
     parser.add_argument('--idle-seconds', type=int, default=3600)
@@ -734,6 +849,12 @@ def main():
         parser.error('Expected run NAME, submit TASK, result ID, restore ID, status or list')
     if args.action == 'submit' and not valid_task(args.name):
         parser.error('Expected one trimmed printable task of 1 to 800 UTF-16 units')
+    sys.stdout.reconfigure(encoding='utf-8')
+    return client(path, args)
+
+
+def client(path, args):
+    probe = args.action in ('status', 'list')
     startup = None
     if args.action == 'start':
         startup = start(path, args.discard, args.idle_seconds)
@@ -741,8 +862,8 @@ def main():
     if args.action == 'stop' and not path.exists():
         print(json.dumps(dict(state='already_stopped')))
         return
-    if not path.exists() and args.action == 'status':
-        print(json.dumps(dict(state='offline', hint='Run start')))
+    if probe and not path.exists():
+        print(json.dumps(dict(state='offline', authenticated=False, hint='No session key. Before submission only, run start once if permitted.')))
         return 2
     key = path.read_bytes()
     if len(key) != 32:
@@ -752,10 +873,23 @@ def main():
     try:
         response = request(key, ' '.join(filter(None, [args.action, args.name])))
     except ConnectionRefusedError:
-        if args.action != 'status':
+        if not probe:
             raise
-        print(json.dumps(dict(state='offline', hint='Connection refused. Run start')))
+        print(json.dumps(dict(state='offline', authenticated=False, hint='Connection refused. Before submission only, run start once if permitted.')))
         return 2
+    response['authenticated'] = True
+    if args.action in ('status', 'prepare', 'wait') and 'reason' not in response:
+        # A running server may predate the recovery protocol.
+        if response.get('state') == 'busy':
+            response.update(reason='busy', hint=HINTS['busy'])
+        elif response.get('state') == 'cli_error':
+            response.update(reason='inspection_failed', hint=HINTS['inspection_failed'])
+        elif response.get('can_submit') is not True or response.get('composer') is False:
+            response.update(can_submit=False, reason='legacy_server', hint='기존 서버입니다. Skydive를 직접 열고 기존 작업 확인 후 서버를 업데이트하세요.')
+    if response.get('state') == 'not_ready' and 'reason' not in response:
+        nested = response.get('status', {})
+        nested.pop('hint', None)
+        response.update(reason='legacy_server', hint='기존 서버입니다. 먼저 Skydive 창을 열고 서버 버전을 확인하세요.')
     if startup:
         response['server'] = startup
     if args.action == 'stop' and response.get('state') == 'stopping':
@@ -768,7 +902,9 @@ def main():
                 return
             time.sleep(0.1)
         raise SystemExit('Stop unconfirmed')
-    print(json.dumps(response, ensure_ascii=True))
+    print(json.dumps(response, ensure_ascii=False))
+    if args.action in ('prepare', 'wait'):
+        return 0 if response.get('can_submit') is True else 2
     if args.action == 'restore':
         return 0 if response.get('state') == 'restored' else 2
     if args.action in ('run', 'submit', 'result'):

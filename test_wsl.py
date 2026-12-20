@@ -13,7 +13,7 @@ class WrapperTests(unittest.TestCase):
             for name, script in {
                 'uv.exe': 'cat >/dev/null; pwd',
                 'wslpath': 'echo "$2"',
-                'apm-cli/Scripts/python.exe': 'cat',
+                'apm-cli/Scripts/python.exe': 'if [ "$3" = submit ]; then cat; else echo "$3"; fi',
             }.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -25,3 +25,8 @@ class WrapperTests(unittest.TestCase):
                 ['sh', wrapper, 'submit', '--stdin'], cwd=root, input=task,
                 env=dict(os.environ, PATH=folder + ':' + os.environ['PATH']))
             self.assertEqual(output, task)
+            for action in ('prepare', 'wait'):
+                output = subprocess.check_output(
+                    ['sh', wrapper, action], cwd=root,
+                    env=dict(os.environ, PATH=folder + ':' + os.environ['PATH']))
+                self.assertEqual(output.strip().decode(), action)

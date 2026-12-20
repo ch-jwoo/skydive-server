@@ -8,6 +8,19 @@ using UIA;
 internal sealed class Snapshot {
     internal string State="unknown";
     internal bool HasDraft, Stopped, Working, Setup, Ambiguous, HasEditor, ReadOnly, Incomplete, Blocked;
+    internal bool Taskbar, Window, OtherEdit;
+    internal string Diagnosis {
+        get {
+            if(State!="unknown" && State!="idle") return State;
+            if(Incomplete) return "incomplete_tree";
+            if(Ambiguous) return "ambiguous_controls";
+            if(HasEditor) return ReadOnly?"readonly":"editable";
+            if(OtherEdit) return "unrecognized_editor";
+            if(OpenButton!=null) return "panel_collapsed";
+            if(!Window) return Taskbar?"taskbar_only":"window_missing";
+            return "composer_missing";
+        }
+    }
     internal IntPtr Root;
     internal IUIAutomationElement Field, OpenButton;
     internal IUIAutomationValuePattern Value;
@@ -50,8 +63,12 @@ internal sealed class Client {
             (id=="Stop" || name=="Stop Skydive" || name=="停止 Skydive"))) s.Stopped=true;
         if(name=="Working" || name=="正在工作" || name=="工作中") s.Working=true;
         if(type==50000 && (id=="Rest" || name=="Control computer" || name=="控制电脑") && e.CurrentIsEnabled!=0)
+        {
+            if(s.OpenButton!=null && api.CompareElements(s.OpenButton,e)==0) s.Ambiguous=true;
             s.OpenButton=e;
-        if(!Editor(type,id,name) || e.CurrentIsPassword!=0) return;
+        }
+        if(type!=50004) return;
+        if(!Editor(type,id,name) || e.CurrentIsPassword!=0) { s.OtherEdit=true; return; }
         if (s.Field!=null && api.CompareElements(s.Field,e)==0) { s.Ambiguous=true; return; }
         s.HasEditor=true; s.Field=e; s.Root=root;
         s.Value=e.GetCurrentPattern(10002) as IUIAutomationValuePattern;
@@ -76,12 +93,17 @@ internal sealed class Client {
         foreach (var h in wins) if(IsSetup(Native.Title(h))) {s.Setup=true; s.Classify(); return s;}
         foreach(var h in wins) {
             string cls=Native.Class(h);
-            if (cls=="tooltips_class32" || cls=="#32768" || cls=="IME" ||
-                cls.StartsWith("OpenAI.Skydive.Taskbar.",StringComparison.Ordinal)) continue;
+            if(cls.StartsWith("OpenAI.Skydive.Taskbar.",StringComparison.Ordinal)) {
+                s.Taskbar=true;
+                continue;
+            }
+            if (cls=="tooltips_class32" || cls=="#32768" || cls=="IME") continue;
 
             if(cls=="OpenAI.Skydive.Overlay") continue;
+            s.Window=true;
             try {
                 var nodes=Nodes(h).ToList();
+                if(nodes.Count>320) s.Incomplete=true;
                 foreach(var e in nodes) Inspect(e,h,s);
                 if(nodes.Count==1 && cls=="WinUIDesktopWin32WindowClass" && Native.Title(h)=="Skydive" &&
                     !new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent()).IsInRole(

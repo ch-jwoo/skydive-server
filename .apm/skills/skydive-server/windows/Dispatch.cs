@@ -1,12 +1,50 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Runtime.InteropServices;
+
+[ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")]
+internal class ActivationManager {}
+
+[ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IActivationManager {
+    void ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string app,
+        [MarshalAs(UnmanagedType.LPWStr)] string args,
+        uint options,out uint pid);
+}
 
 internal static class Dispatch {
+    // No ticket, editor writes or keystrokes in this path.
+    static string Panel(string action) {
+        Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
+        int pid=Native.ClientPid();
+        if(pid==0) return "closed";
+        if(Native.UIAccess(pid)!=true) return "access_denied";
+        if(!Native.HasDesktop()) return "desktop_locked";
+        var s=new Client(pid).Read();
+        if(action=="inspect" || s.HasDraft) return s.HasDraft?"draft_present":s.Diagnosis;
+        if(action=="activate" && s.Diagnosis=="taskbar_only") {
+            uint activated;
+            try {
+                ((IActivationManager)new ActivationManager()).ActivateApplication(Native.Package+"!Skydive","",0,out activated);
+            } catch(COMException) { return "activation_failed"; }
+            return "activated";
+        }
+        if(action=="expand" && s.Diagnosis=="panel_collapsed") {
+            var button=s.OpenButton.GetCurrentPattern(10000) as UIA.IUIAutomationInvokePattern;
+            if(button==null) return "cannot_expand";
+            button.Invoke();
+            return "expanded";
+        }
+        return s.Diagnosis;
+    }
+
     internal static bool Owned(Ticket t,string text) {
         return !String.IsNullOrEmpty(text) && Ticket.Hash(text)==t.RequestHash;
     }
     static string Run(string action,string id) {
+        if(action=="inspect" || action=="activate" || action=="expand") return Panel(action);
         if(action=="prepare") {
             string task=Console.In.ReadToEnd();
             if(String.IsNullOrWhiteSpace(task) || task.Length>800 || task.Trim()!=task ||

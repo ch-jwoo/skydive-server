@@ -10,7 +10,9 @@ Check status from this skill directory.
 
 Replace `status` with the command you need.
 
-1. If offline, run `start` once. Leave Windows UAC to the user.
-2. Send the request once with `submit "TASK"`. Wait for the result and verify the outcome.
-3. If the connection fails before submission, explain why and continue with permitted computer use unless the user restricted the tool or denied access.
-4. If delivery is uncertain, check `result ID` when available and inspect the target. Do not repeat work that may have run.
+1. Before any submission, if `status` or `list` reports `state=offline` (missing session key or connection refused, including WinError 10061), run `start` once before switching tools if permitted. Use the same command above with `start` in place of `status`. Only the user may approve Windows UAC. Never retry or bypass denial or cancellation.
+2. Check the status returned by `start`. Never start for busy, timeout, authentication or permission errors. If startup is unconfirmed, recheck `status` once without relaunching. Stop on unresolved authentication errors. Check outstanding work before submitting after a stale session.
+3. `authenticated` confirms the broker connection. `ui_access` describes the app's UIAccess token. `accepting` describes queue capacity. Use `can_submit` for immediate readiness. If ready, running with queue space, or temporarily missing the composer in guarded mode with no draft or pending work, send `submit "TASK"` once. Wait for the result and verify the outcome. The broker can reopen Skydive and expand Control computer before sending.
+4. For diagnostics only, `prepare` attempts safe UI recovery without creating a ticket. `wait` observes readiness without opening anything. Both take no arguments and succeed only with `can_submit=true`. Use the server wrapper, not the separate skydive.exe commands. For persistent failures, report `reason` and `hint`. Never click guessed controls, clear input or restart a busy server. For `legacy_server`, open Skydive manually and arrange an update once all work is resolved.
+5. For `blocked`, `unconfirmed`, a disconnect or uncertain delivery, check `result ID` when available and inspect the target. A later offline probe proves nothing about earlier delivery. Never repeat possibly executed work through any tool. For `restore_pending`, preserve the ID and newer input. Use `restore ID` only after resolving delivery and confirming an idle empty composer.
+6. If startup or recovery fails and the task is definitely unsent, explain why and continue with permitted computer use. Respect tool restrictions and access decisions. Stop on denial or cancellation.

@@ -44,7 +44,15 @@ apm install -g "$PWD" --target codex,claude
 ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKILL.md
 ```
 
-Both skill paths should appear. Installation leaves the server stopped if offline. Open a new Codex or Claude Code session and try “Use Skydive to read the current window title once.” A real task can consume account allowance. The skill tries Skydive before computer use and starts the server once if offline. Approve Windows UAC yourself. For manual checks in WSL use `sh ./wsl-client.sh status` or `sh ./wsl-client.sh start`.
+Both skill paths should appear. Installation leaves the server stopped if offline. Open a new Codex or Claude Code session and try “Use Skydive to read the current window title once.” A real task can consume account allowance. Before submission, if `status` or `list` reports `state=offline` (missing session key or connection refused, including WinError 10061), the skill tries `start` once if permitted before switching tools. Busy, timeout and authentication errors do not trigger startup. Check the returned status before submitting. Stop on denial or cancellation. If startup is unavailable and the task is definitely unsent, explain and use permitted computer use subject to user restrictions. Never replay uncertain work through another tool. Approve Windows UAC yourself. For manual checks in WSL use `sh ./wsl-client.sh status` or `sh ./wsl-client.sh start`.
+
+## Connection and UI recovery
+
+Use `status`, `start` once only if offline, then `submit "TASK"` once. `authenticated` confirms the broker connection, `ui_access` reports the app's Windows UIAccess token, `composer` reports editor detection, and `accepting` describes queue admission. Use `can_submit` for immediate readiness. The upstream CLI can report `ready=true` with a collapsed panel.
+
+Guarded submission rechecks transient UI failures before creating a ticket. It can activate the official app when only its taskbar window remains and invoke an identified panel button, each at most once. Read `reason` and the Korean `hint` on failure. An unrecognized editor suggests a possible UI change. Avoid guessing controls or clearing drafts.
+
+The broker's argument-free `prepare` runs recovery without submitting. `wait` only observes. Both exit successfully only for `can_submit=true`. Polling lasts about five seconds plus individual probes. A busy broker can add five seconds to `wait`. These commands differ from the upstream CLI's task preparation and ticket wait. Use `result ID` for uncertain delivery and never replay it. For `legacy_server`, resolve all work and check other sessions before stopping the old broker and starting the updated package.
 
 ## First run
 

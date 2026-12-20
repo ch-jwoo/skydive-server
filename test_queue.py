@@ -54,6 +54,33 @@ class QueueTests(unittest.TestCase):
                 self.fail('wrong queue depth')
             time.sleep(0.02)
 
+    def test_authenticated_recovery_then_uncertain_delivery(self):
+        stages = []
+        def desktop(action, *args):
+            self.assertEqual(action, 'status')
+            opened = 'activate' in stages
+            return dict(state='idle' if opened else 'unknown', composer=opened, ready=opened,
+                        result_store=True, draft=False, ui_access=True)
+        def ui(digest, action, *args):
+            stages.append(action)
+            return dict(inspect='taskbar_only', activate='activated',
+                        prepare='ZK123456 aGVsbG8gZXhhY3Q=', submit='error')[action]
+        self.server.session = s.Session({}, s.Dispatch('digest', desktop, ui))
+        self.assertEqual(self.call('status')['reason'], 'taskbar_only')
+        self.assertEqual(self.call('submit hello')['state'], 'unconfirmed')
+        self.assertEqual(self.call('prepare')['reason'], 'blocked')
+        self.assertEqual(self.call('submit hello')['state'], 'blocked')
+        self.assertEqual(stages, ['inspect', 'inspect', 'activate', 'prepare', 'submit'])
+
+    def test_wait_observes_running_job_without_submitting(self):
+        first = self.hold()
+        self.assertFalse(self.call('prepare')['can_submit'])
+        observer = self.pool.submit(self.call, 'wait')
+        self.release.set()
+        first.result()
+        self.assertTrue(observer.result()['can_submit'])
+        self.assertEqual(self.calls, [('run', 'first')])
+
     def test_fifo_and_routing(self):
         first = self.hold()
         second = self.pool.submit(self.call, 'submit second')
