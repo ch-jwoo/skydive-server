@@ -535,10 +535,20 @@ def serve(path, background=False, digest=None, discard=None, idle=3600):
     key = secrets.token_bytes(32)
     invoke = Dispatch(digest) if digest else cli
     with Server(Session({'check': CHECK}, invoke), key) as server:
-        if discard:
-            adapter(digest, 'clear', discard)
-        write_key(path, key)
+        # Binding succeeded. Only an explicit background launch can replace a stale key.
+        if background and path.exists():
+            check_session_file(path)
+            fresh = path.with_name(path.name + '.' + secrets.token_hex(12))
+            write_key(fresh, key)
+            try:
+                os.replace(fresh, path)
+            finally:
+                fresh.unlink(missing_ok=True)
+        else:
+            write_key(path, key)
         try:
+            if discard:
+                adapter(digest, 'clear', discard)
             if not background:
                 print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
             server.timeout = 0.5
@@ -616,18 +626,68 @@ def elevate(discard=None, idle=3600):
         raise SystemExit('Windows approval declined or launch failed. No retry.')
 
 
+def check_session_file(path):
+    if path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size != 32:
+        raise SystemExit('Invalid or incomplete session file. Check startup and status. File preserved.')
+
+
+@contextmanager
+def startup_lock(path):
+    # The OS releases this lock even if the launcher is interrupted.
+    with path.with_suffix('.start.lock').open('a+b') as lock:
+        lock.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit('Start already in progress. Wait for status.') from None
+        yield
+
+
+def available_port():
+    with socket.socket() as probe:
+        if os.name == 'nt':
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            probe.bind(ADDRESS)
+        except OSError:
+            raise SystemExit('Port 47826 unavailable. Check for startup or another listener. No launch.') from None
+
+
 def start(path, discard=None, idle=3600):
-    if path.exists():
-        if discard:
-            raise SystemExit('Session already exists. Stop it first.')
-        return 'already_running'
-    print('Local session key holders can request desktop actions.', file=sys.stderr)
-    elevate(discard, idle)
-    for _ in range(150):
-        if path.is_file() and path.stat().st_size == 32:
-            return 'started'
-        time.sleep(0.1)
-    raise SystemExit('Startup unconfirmed. Check status before retrying.')
+    with startup_lock(path):
+        if path.exists():
+            check_session_file(path)
+            key = path.read_bytes()
+            try:
+                reply = request(key, 'queue')
+            except ConnectionRefusedError:
+                print('Stale session suspected. Check any outstanding desktop work before submitting.',
+                      file=sys.stderr)
+            except (OSError, ValueError, EOFError):
+                raise SystemExit('Cannot authenticate listener on port 47826. Check status and port owner. Session preserved.') from None
+            else:
+                if reply.get('state') != 'queue' or discard:
+                    raise SystemExit('Existing session. Check status before recovery.')
+                return 'already_running'
+        available_port()
+        print('Local session key holders can request desktop actions.', file=sys.stderr)
+        elevate(discard, idle)
+        for _ in range(150):
+            if path.is_file() and path.stat().st_size == 32:
+                try:
+                    if request(path.read_bytes(), 'queue').get('state') == 'queue':
+                        return 'started'
+                except (ConnectionRefusedError, PermissionError, FileNotFoundError):
+                    pass
+                except (ValueError, OSError, EOFError):
+                    raise SystemExit('Startup authentication failed. Check status and port 47826.') from None
+            time.sleep(0.1)
+        raise SystemExit('Startup unconfirmed. Check status and port 47826 before retrying.')
 
 
 def read_task(stream):
@@ -681,12 +741,21 @@ def main():
     if args.action == 'stop' and not path.exists():
         print(json.dumps(dict(state='already_stopped')))
         return
+    if not path.exists() and args.action == 'status':
+        print(json.dumps(dict(state='offline', hint='Run start')))
+        return 2
     key = path.read_bytes()
     if len(key) != 32:
         raise ValueError('Missing session key')
     if args.stdin and request(key, 'status').get('guarded') is not True:
         raise SystemExit('Standard input requires the guarded adapter')
-    response = request(key, ' '.join(filter(None, [args.action, args.name])))
+    try:
+        response = request(key, ' '.join(filter(None, [args.action, args.name])))
+    except ConnectionRefusedError:
+        if args.action != 'status':
+            raise
+        print(json.dumps(dict(state='offline', hint='Connection refused. Run start')))
+        return 2
     if startup:
         response['server'] = startup
     if args.action == 'stop' and response.get('state') == 'stopping':

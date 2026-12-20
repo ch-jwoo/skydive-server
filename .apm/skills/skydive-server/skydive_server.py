@@ -1,0 +1,786 @@
+"""Windows session broker. Python 3.10+, standard library only."""
+import argparse
+import base64
+import ctypes
+from contextlib import contextmanager
+import time
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import socketserver
+import select
+import threading
+from collections import deque
+import subprocess
+import sys
+
+MAX_WAITING = 16
+QUEUE_SECONDS = 900
+RESULT_SECONDS = 180
+POLL_SECONDS = 3
+ADDRESS = ('127.0.0.1', 47826)
+SHA256 = '3dc872ace7e9eaa71798fb88b631ae658bb73e66e996f807b3610a531729f5c1'
+CHECK = 'Return exactly SKY-SERVER-7391. Do not open or change anything.'
+
+
+def current_sid():
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    api = ctypes.WinDLL('advapi32', use_last_error=True)
+    token, size = w.HANDLE(), w.DWORD()
+    if not api.OpenProcessToken(w.HANDLE(-1), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        api.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        if not api.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = w.LPWSTR()
+        if not api.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(buf), ctypes.byref(sid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sid.value
+        finally:
+            kernel.LocalFree(sid)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def write_key(path, key):
+    # A protected DACL at CREATE_NEW time avoids any inherited access window.
+    import msvcrt
+    from ctypes import wintypes as w
+    class Attributes(ctypes.Structure):
+        _fields_ = [('size', w.DWORD), ('descriptor', w.LPVOID), ('inherit', w.BOOL)]
+    api = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    sd = w.LPVOID()
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f'D:P(A;;FA;;;{current_sid()})', 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = Attributes(ctypes.sizeof(Attributes), sd, False)
+        kernel.CreateFileW.restype = w.HANDLE
+        handle = kernel.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(attrs), 1, 128, None)
+        if handle == w.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        with os.fdopen(msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_WRONLY), 'wb') as f:
+            f.write(key)
+    finally:
+        kernel.LocalFree(sd)
+
+
+@contextmanager
+def verified(exe, digest):
+    # Hold a read-only share through launch, denying replacement and writes.
+    import msvcrt
+    from ctypes import wintypes as w
+    if exe.resolve(strict=True) != exe.absolute():
+        raise ValueError('Unexpected executable link')
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.restype = w.HANDLE
+    handle = kernel.CreateFileW(str(exe), 0x80000000, 1, None, 3, 128, None)
+    if handle == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDONLY), 'rb') as f:
+        if hashlib.sha256(f.read()).hexdigest() != digest:
+            raise ValueError('Unexpected executable digest')
+        yield
+
+
+def close_skydive_window():
+    """Request a normal close only for the packaged Skydive window on this desktop."""
+    from ctypes import wintypes as w
+    user = ctypes.WinDLL('user32')
+    kernel = ctypes.WinDLL('kernel32')
+    user.FindWindowW.restype = w.HWND
+    kernel.OpenProcess.restype = w.HANDLE
+    hwnd = w.HWND(user.FindWindowW('WinUIDesktopWin32WindowClass', 'Skydive'))
+    if not hwnd or not user.IsWindowVisible(hwnd):
+        return
+    pid = w.DWORD()
+    user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    handle = w.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+    if not handle:
+        return
+    try:
+        family = ctypes.create_unicode_buffer(256)
+        size = w.DWORD(len(family))
+        if kernel.GetPackageFamilyName(handle, ctypes.byref(size), family) != 0:
+            return
+        path = ctypes.create_unicode_buffer(32768)
+        size = w.DWORD(len(path))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+            return
+        owner = w.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if (family.value == 'OpenAI.Codex_2p2nqsd0c76g0' and owner.value == pid.value
+                and Path(path.value).name.lower() == 'skydive.exe'):
+            user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def cli(*args):
+    exe = Path.home()/'.local/bin/skydive.exe'
+    with verified(exe, SHA256):
+        proc = subprocess.run([str(exe), *args], cwd=exe.parent, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict) or proc.returncode and data.get('state') == 'result':
+        raise ValueError('Invalid CLI output')
+    return data
+
+
+def adapter(digest, action, ticket, text=''):
+    if not re.fullmatch('[a-f0-9]{64}', digest) or (action != 'prepare' and not re.fullmatch('ZK[0-9]{6}', ticket)):
+        raise ValueError('Invalid adapter or ticket')
+    exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(digest+'.exe')
+    with verified(exe, digest):
+        proc = subprocess.run([str(exe), action, ticket], cwd=exe.parent, input=text.encode(),
+                              capture_output=True, timeout=35, creationflags=subprocess.CREATE_NO_WINDOW)
+    return proc.stdout.decode('ascii').strip()
+
+
+class Dispatch:
+    def __init__(self, digest, invoke=cli, ui=adapter):
+        self.digest, self.invoke, self.ui = digest, invoke, ui
+
+    def __call__(self, action, *args):
+        if action not in ('run', 'probe'):
+            return self.invoke(action, *args)
+        try:
+            ticket, encoded = self.ui(self.digest, 'prepare', '-', args[0]).split(' ', 1)
+            text = base64.b64decode(encoded, validate=True).decode('utf-8')
+            if not re.fullmatch('ZK[0-9]{6}', ticket) or not text.startswith(args[0] + ' '):
+                raise ValueError('Unexpected preparation')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return dict(state='not_sent', reason='prepare_failed')
+        try:
+            stage = self.ui(self.digest, 'probe' if action == 'probe' else 'submit', ticket, text)
+            if stage != 'posted':
+                if stage in ('not_ready', 'not_empty', 'no_focus', 'not_sent_cleared',
+                             'not_sent_preserved', 'unavailable', 'mismatch', 'draft_changed',
+                             'not_sent_restored', 'not_sent_restore_pending'):
+                    return dict(state='not_sent', id=ticket, reason=stage)
+                return dict(state='unconfirmed', id=ticket, reason=stage)
+            result = self.invoke('result', ticket)
+            if result.get('id') != ticket:
+                return dict(state='unconfirmed', id=ticket)
+            return result
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return dict(state='unconfirmed', id=ticket, reason='dispatch_error')
+
+    def progress(self, ticket):
+        try:
+            value = self.ui(self.digest, 'progress', ticket)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if re.fullmatch(r'[1-9][0-9]{0,18} [0-9]{1,19}', value):
+            return tuple(map(int, value.split()))
+        return None
+
+    def finish(self, ticket, action='finish'):
+        try:
+            return self.ui(self.digest, action, ticket)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 'restore_pending'
+
+
+def ready(status, guarded=False):
+    if status.get('result_store') is not True:
+        return False
+    if status.get('draft') is False:
+        return status.get('ready') is True
+    return (guarded and status.get('draft') is True and status.get('state') == 'idle'
+            and status.get('ui_access') is True)
+
+
+class Session:
+    def __init__(self, tasks, invoke=cli):
+        self.tasks = dict(tasks)
+        self.invoke = invoke
+        self.guarded = isinstance(invoke, Dispatch)
+        if self.guarded and self.tasks.get('check') == CHECK:
+            self.tasks.setdefault('check-draft', CHECK)
+        self.pending = None
+        self.ids = set()
+        self.close_at = None
+        self.stopping = False
+
+    def handle(self, command, *, wait_ready=None, before_send=None):
+        if command == 'stop':
+            self.stopping = True
+            return dict(state='stopping')
+        if command == 'list':
+            return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
+        if command == 'status':
+            admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
+            status = self.invoke('status')
+            return dict(status, blocked=self.pending is not None, elevated=admin,
+                        can_submit=self.pending is None and ready(status, self.guarded),
+                        dynamic=True, guarded=self.guarded)
+        if command.startswith('restore '):
+            ticket = command[8:]
+            if not self.guarded or not re.fullmatch('ZK[0-9]{6}', ticket):
+                return dict(state='denied')
+            if self.pending is not None:
+                return dict(state='blocked', id=self.pending)
+            return dict(state=self.invoke.finish(ticket, 'restore'), id=ticket)
+        if command.startswith('result '):
+            ticket = command[7:]
+            if ticket not in self.ids:
+                return dict(state='unknown_ticket')
+            result = self.invoke('result', ticket)
+            if result.get('id') != ticket:
+                return dict(state='unconfirmed')
+        elif command.startswith(('run ', 'submit ')):
+            if command.startswith('submit '):
+                task = command[7:]
+                if not valid_task(task):
+                    return dict(state='invalid_task')
+            else:
+                task = self.tasks.get(command[4:])
+                if task is None:
+                    return dict(state='denied')
+            if self.pending is not None:
+                return dict(state='blocked', id=self.pending)
+            status = self.invoke('status')
+            while not ready(status, self.guarded):
+                if wait_ready is None or status.get('state') not in ('active', 'working'):
+                    return dict(state='not_ready', status=status)
+                refusal = wait_ready()
+                if refusal:
+                    return refusal
+                status = self.invoke('status')
+            if before_send:
+                refusal = before_send()
+                if refusal:
+                    return refusal
+            # Latch before dispatch. Never submit another task on ambiguous delivery.
+            self.pending = ''
+            probe = self.guarded and command == 'run check-draft' and task == CHECK
+            result = self.invoke('probe' if probe else 'run', task)
+            if result.get('state') == 'not_sent':
+                self.pending = None
+                return result
+            ticket = result.get('id')
+            if not isinstance(ticket, str) or not re.fullmatch('[A-Za-z0-9_-]{1,64}', ticket):
+                return dict(state='unconfirmed')
+            self.pending = ticket
+            self.ids.add(ticket)
+        else:
+            return dict(state='denied')
+        if result.get('state') in ('result', 'failed') and result.get('request_matched') is True:
+            if self.pending == ticket:
+                if isinstance(self.invoke, Dispatch):
+                    result['draft_cleanup'] = self.invoke.finish(ticket)
+                self.pending = None
+                self.close_at = time.monotonic() + 180
+            return result
+        return dict(state='unconfirmed', id=ticket, reason=result.get('reason', result.get('state')))
+
+
+def sign(key, payload):
+    return hmac.digest(key, payload, 'sha256').hex().encode()
+
+
+def line(stream, limit):
+    data = stream.readline(limit + 1)
+    if len(data) > limit or not data.endswith(b'\n'):
+        raise ValueError('Invalid message')
+    return data[:-1]
+
+
+class Handler(socketserver.StreamRequestHandler):
+    timeout = 4
+
+    def handle(self):
+        try:
+            nonce = secrets.token_hex(32).encode()
+            self.wfile.write(nonce + b' ' + sign(self.server.key, b'S'+nonce) + b'\n')
+            tag, command = line(self.rfile, 4096).split(b' ', 1)
+            if not hmac.compare_digest(tag, sign(self.server.key, b'Q'+nonce+command)):
+                return
+            try:
+                result = self.server.dispatch(command.decode('utf-8'), self.connection)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                result = dict(state='cli_error', blocked=self.server.session.pending is not None)
+            payload = json.dumps(result).encode()
+            tag = sign(self.server.key, b'R'+nonce+command+b'\0'+payload)
+            self.wfile.write(tag+b' '+payload+b'\n')
+        except (ValueError, OSError):
+            return
+
+
+class ProgressClock:
+    """Only strictly increasing evidence for one matched task renews the wait."""
+    def __init__(self, started):
+        self.last = started
+        self.task = None
+        self.high = 0
+        self.updates = 0
+
+    def observe(self, sample, now):
+        if sample is None:
+            return
+        task, amount = sample
+        if self.task is None:
+            self.task = task
+        if task == self.task and amount > self.high:
+            self.high = amount
+            self.last = now
+            self.updates += 1
+
+    def remaining(self):
+        return max(0, self.last + RESULT_SECONDS - time.monotonic())
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """Authenticate independently. A single FIFO turn owns the desktop and tickets."""
+    request_queue_size = 32
+    daemon_threads = False
+
+    def __init__(self, session, key, address=ADDRESS):
+        self.last_activity = time.monotonic()
+        self.session, self.key = session, key
+        self.changed = threading.Condition()
+        self.waiting = deque()
+        self.active = None
+        self.running_job = False
+        self.admission = threading.BoundedSemaphore(MAX_WAITING + 8)
+        super().__init__(address, Handler)
+
+    def process_request(self, sock, address):
+        if not self.admission.acquire(blocking=False):
+            self.shutdown_request(sock)
+            return
+        try:
+            super().process_request(sock, address)
+        except BaseException:
+            self.admission.release()
+            raise
+
+    def process_request_thread(self, sock, address):
+        try:
+            super().process_request_thread(sock, address)
+        finally:
+            self.admission.release()
+
+    def close_if_idle(self):
+        with self.changed:
+            session = self.session
+            if (session.close_at is None or time.monotonic() < session.close_at
+                    or self.active or self.waiting or session.stopping or session.pending is not None):
+                return
+            self.active = 'idle-check'
+            session.close_at = None
+        try:
+            status = session.invoke('status')
+            with self.changed:
+                if (not self.waiting and not session.stopping and status.get('state') == 'idle'
+                        and ready(status)):
+                    close_skydive_window()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            with self.changed:
+                self.active = None
+                self.changed.notify_all()
+
+    def expired(self, idle):
+        with self.changed:
+            if not self.active and not self.waiting and time.monotonic()-self.last_activity >= idle:
+                self.session.stopping = True
+            return self.session.stopping and not self.active
+
+    def queue_info(self):
+        return dict(running=self.running_job, queued=len(self.waiting), capacity=MAX_WAITING,
+                    accepting=not self.session.stopping and len(self.waiting)<MAX_WAITING
+                    and (self.running_job or self.session.pending is None))
+
+    def dispatch(self, command, sock):
+        is_job = command.startswith(('run ', 'submit '))
+        with self.changed:
+            if command == 'stop':
+                self.session.stopping = True
+                self.changed.notify_all()
+                return dict(state='stopping', running=self.running_job)
+            if command == 'queue':
+                return dict(state='queue', **self.queue_info())
+            if command == 'list':
+                return self.session.handle(command)
+            if self.session.stopping:
+                return dict(state='stopping', submitted=False)
+            if command == 'status' and (self.active or self.waiting):
+                return dict(state='busy', can_submit=False, dynamic=True,
+                            guarded=self.session.guarded, **self.queue_info())
+            if not is_job and (self.active or self.waiting):
+                return dict(state='busy', **self.queue_info())
+            if is_job and len(self.waiting) >= MAX_WAITING:
+                return dict(state='queue_full', submitted=False)
+            token = secrets.token_hex(12)
+            arrived = time.monotonic()
+            self.waiting.append(token)
+            try:
+                while self.active or self.waiting[0] != token:
+                    refusal = self.refuse(sock, arrived)
+                    if refusal:
+                        return refusal
+                    self.changed.wait(0.5)
+                refusal = self.refuse(sock, arrived)
+                if refusal:
+                    return refusal
+                self.active = token
+                self.running_job = is_job
+            finally:
+                self.waiting.remove(token)
+                self.changed.notify_all()
+        try:
+            if not is_job:
+                result = self.session.handle(command)
+                if command == 'status':
+                    with self.changed:
+                        result.update(self.queue_info(), running=False,
+                                      accepting=self.session.pending is None and
+                                      not self.session.stopping and len(self.waiting)<MAX_WAITING)
+                return result
+            if self.session.pending is not None:
+                return dict(state='blocked', submitted=False, request_id=token)
+            def wait_ready():
+                with self.changed:
+                    if time.monotonic() - started >= RESULT_SECONDS:
+                        return dict(state='desktop_busy', submitted=False)
+                    self.changed.wait(min(POLL_SECONDS, 1))
+                    return self.refuse(sock, arrived)
+            started = time.monotonic()
+            def before_send():
+                nonlocal started
+                started = time.monotonic()
+                return self.refuse(sock, arrived)
+            result = self.session.handle(command, wait_ready=wait_ready, before_send=before_send)
+            # The CLI wait may finish before Skydive. Poll only this exact ticket.
+            clock = ProgressClock(started)
+            while (result.get('state') == 'unconfirmed' and result.get('id')
+                   and result.get('reason') in ('pending', 'timeout', 'unconfirmed', 'unverified')
+                   and not self.session.stopping):
+                if self.session.guarded:
+                    sample = self.session.invoke.progress(result['id'])
+                    clock.observe(sample, time.monotonic())
+                remaining = clock.remaining()
+                if not remaining:
+                    result['idle_timeout'] = True
+                    break
+                with self.changed:
+                    self.changed.wait_for(lambda: self.session.stopping,
+                                          timeout=min(POLL_SECONDS, remaining))
+                if self.session.stopping:
+                    break
+                if not self.session.guarded and not clock.remaining():
+                    # Unguarded CLI has no task progress probe.
+                    continue
+                result = self.session.handle('result '+result['id'])
+            return dict(result, request_id=token, queue_wait_ms=int((started-arrived)*1000),
+                        progress_updates=clock.updates)
+        finally:
+            with self.changed:
+                if is_job or command.startswith('restore '):
+                    self.last_activity = time.monotonic()
+                self.active = None
+                self.running_job = False
+                self.changed.notify_all()
+
+    def refuse(self, sock, arrived):
+        if self.session.stopping:
+            return dict(state='stopping', submitted=False)
+        if time.monotonic()-arrived >= QUEUE_SECONDS:
+            return dict(state='queue_timeout', submitted=False)
+        # This protocol accepts one request per connection. EOF cancels an
+        # unstarted job, never one already sent to the desktop.
+        if select.select([sock], [], [], 0)[0]:
+            return dict(state='disconnected', submitted=False)
+        return None
+
+
+def request(key, command, address=ADDRESS):
+    command = command.encode('utf-8')
+    with socket.create_connection(address, timeout=4) as sock, sock.makefile('rb') as stream:
+        sock.settimeout(8)
+        nonce, proof = line(stream, 131).split(b' ', 1)
+        if not hmac.compare_digest(proof, sign(key, b'S'+nonce)):
+            raise ValueError('Server not authenticated')
+        if not re.fullmatch(b'[0-9a-f]{64}', nonce):
+            raise ValueError('Invalid challenge')
+        sock.sendall(sign(key, b'Q'+nonce+command)+b' '+command+b'\n')
+        # A progressing job can outlive any fixed client timeout. The server
+        # enforces admission and inactivity timeouts independently.
+        sock.settimeout(None if command.startswith((b'run ', b'submit ')) else 300)
+        tag, payload = line(stream, 1048576).split(b' ', 1)
+        if not hmac.compare_digest(tag, sign(key, b'R'+nonce+command+b'\0'+payload)):
+            raise ValueError('Invalid response')
+        return json.loads(payload)
+
+
+def valid_task(task):
+    return (bool(task) and not task.startswith('-') and task == task.strip()
+            and task.isprintable() and len(task.encode('utf-16-le')) <= 1600)
+
+
+def serve(path, background=False, digest=None, discard=None, idle=3600):
+    key = secrets.token_bytes(32)
+    invoke = Dispatch(digest) if digest else cli
+    with Server(Session({'check': CHECK}, invoke), key) as server:
+        # Binding succeeded. Only an explicit background launch can replace a stale key.
+        if background and path.exists():
+            check_session_file(path)
+            fresh = path.with_name(path.name + '.' + secrets.token_hex(12))
+            write_key(fresh, key)
+            try:
+                os.replace(fresh, path)
+            finally:
+                fresh.unlink(missing_ok=True)
+        else:
+            write_key(path, key)
+        try:
+            if discard:
+                adapter(digest, 'clear', discard)
+            if not background:
+                print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
+            server.timeout = 0.5
+            while not server.expired(idle):
+                server.handle_request()
+                server.close_if_idle()
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def sdk_available():
+    sdk = Path(os.environ['ProgramFiles(x86)'])/'Microsoft SDKs/Windows/v10.0A/bin/NETFX 4.8 Tools/x64'
+    return (sdk/'TlbImp.exe').is_file()
+
+
+# Bind build inputs to this release. Compile the verified snapshot, not the checkout.
+INPUTS = {
+    'Client.cs': 'f3d1b4cf871ce07c87857b90b09792f8e82eb9c4a064115b7d855c729620bcee',
+    'Dispatch.cs': '89c649d6c5ba489cb2b3020d19c8c72b8388d2782d9cc6df182125e3a8228bb9',
+    'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
+    'Native.cs': 'f2637a64ffd4af406ddaabf7b01d9eb2c3ab5b59add3e846891c2da32799fd6b',
+    'TaskStore.cs': '320c104ce9b01c5de3b7aa2d5783a7b20bb0985099f5ff1f09abe1db672ff22f',
+    'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
+    'build.py': 'b402bc0bdc2c0b4647a1ee1d4f8bb796683fc2d5b6773cba570e11bc5189d913',
+}
+
+
+def snapshot(src, dst):
+    for name, expected in INPUTS.items():
+        data = (src/name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError('Changed adapter source')
+        (dst/name).write_bytes(data)
+
+
+def build_adapter(src):
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        snapshot(src, Path(folder))
+        return subprocess.check_output([sys.executable, '-I', str(Path(folder)/'build.py')], timeout=60)
+
+
+def elevate(discard=None, idle=3600):
+    # Bind the elevated process to exactly the reviewed bytes at launch.
+    source = Path(__file__).resolve()
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    loader = (
+        "import hashlib,os,pathlib,sys;"
+        "p=pathlib.Path(sys.argv[1]);"
+        "b=p.read_bytes();"
+        "hashlib.sha256(b).hexdigest()==sys.argv[2] or sys.exit(3);"
+        "os.path.samefile(os.environ['LOCALAPPDATA'],sys.argv[3]) or sys.exit(4);"
+        "sys.argv=[str(p),'background',*sys.argv[4:]];"
+        "exec(compile(b,str(p),'exec'),{'__name__':'__main__','__file__':str(p)})"
+    )
+    exe = Path(sys._base_executable).resolve()
+    options = ['--idle-seconds', str(idle)]
+    build = source.parent/'windows/build.py'
+    if build.is_file() and sdk_available():
+        output = build_adapter(build.parent)
+        digest_ui = output.decode('ascii').strip().splitlines()[-1]
+        if not re.fullmatch('[a-f0-9]{64}', digest_ui):
+            raise ValueError('Adapter build failed')
+        options.extend(['--adapter', digest_ui])
+        if discard:
+            options.extend(['--discard', discard])
+    elif discard:
+        raise SystemExit('Adapter unavailable. Existing draft preserved.')
+    params = subprocess.list2cmdline(['-I', '-S', '-c', loader, str(source), digest,
+                                     os.environ['LOCALAPPDATA'], *options])
+    shell = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteW
+    shell.argtypes = [ctypes.c_void_p] + [ctypes.c_wchar_p]*4 + [ctypes.c_int]
+    shell.restype = ctypes.c_ssize_t
+    if shell(None, 'runas', str(exe), params, str(exe.parent), 0) <= 32:
+        raise SystemExit('Windows approval declined or launch failed. No retry.')
+
+
+def check_session_file(path):
+    if path.resolve() != path.absolute() or not path.is_file() or path.stat().st_size != 32:
+        raise SystemExit('Invalid or incomplete session file. Check startup and status. File preserved.')
+
+
+@contextmanager
+def startup_lock(path):
+    # The OS releases this lock even if the launcher is interrupted.
+    with path.with_suffix('.start.lock').open('a+b') as lock:
+        lock.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit('Start already in progress. Wait for status.') from None
+        yield
+
+
+def available_port():
+    with socket.socket() as probe:
+        if os.name == 'nt':
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            probe.bind(ADDRESS)
+        except OSError:
+            raise SystemExit('Port 47826 unavailable. Check for startup or another listener. No launch.') from None
+
+
+def start(path, discard=None, idle=3600):
+    with startup_lock(path):
+        if path.exists():
+            check_session_file(path)
+            key = path.read_bytes()
+            try:
+                reply = request(key, 'queue')
+            except ConnectionRefusedError:
+                print('Stale session suspected. Check any outstanding desktop work before submitting.',
+                      file=sys.stderr)
+            except (OSError, ValueError, EOFError):
+                raise SystemExit('Cannot authenticate listener on port 47826. Check status and port owner. Session preserved.') from None
+            else:
+                if reply.get('state') != 'queue' or discard:
+                    raise SystemExit('Existing session. Check status before recovery.')
+                return 'already_running'
+        available_port()
+        print('Local session key holders can request desktop actions.', file=sys.stderr)
+        elevate(discard, idle)
+        for _ in range(150):
+            if path.is_file() and path.stat().st_size == 32:
+                try:
+                    if request(path.read_bytes(), 'queue').get('state') == 'queue':
+                        return 'started'
+                except (ConnectionRefusedError, PermissionError, FileNotFoundError):
+                    pass
+                except (ValueError, OSError, EOFError):
+                    raise SystemExit('Startup authentication failed. Check status and port 47826.') from None
+            time.sleep(0.1)
+        raise SystemExit('Startup unconfirmed. Check status and port 47826 before retrying.')
+
+
+def read_task(stream):
+    task = stream.read(4097).decode('utf-8').removesuffix('\n').removesuffix('\r')
+    if not valid_task(task):
+        raise ValueError('Invalid stdin task')
+    return task
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['start', 'stop', 'queue', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result', 'restore'])
+    parser.add_argument('name', nargs='?')
+    parser.add_argument('--stdin', action='store_true')
+    parser.add_argument('--idle-seconds', type=int, default=3600)
+    parser.add_argument('--adapter', help=argparse.SUPPRESS)
+    parser.add_argument('--discard', help='Clear only an explicitly identified unsent ticket at startup')
+    args = parser.parse_args()
+    if not 60 <= args.idle_seconds <= 86400:
+        parser.error('Idle timeout must be between 60 and 86400 seconds')
+    if args.stdin:
+        if args.action != 'submit' or args.name is not None:
+            parser.error('Use submit --stdin without a positional task')
+        args.name = read_task(sys.stdin.buffer)
+    if args.adapter and args.action != 'background':
+        parser.error('Internal adapter option')
+    if args.discard and (args.action not in ('start', 'background') or not re.fullmatch('ZK[0-9]{6}', args.discard)):
+        parser.error('Invalid recovery ticket')
+    if os.name != 'nt':
+        parser.error('Run via Windows Python, including from WSL')
+    path = Path(os.environ['LOCALAPPDATA'])/'skydive-server.session'
+    if args.action == 'background':
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise SystemExit('Administrator approval required')
+        serve(path, background=True,
+              digest=args.adapter, discard=args.discard, idle=args.idle_seconds)
+        return
+    if args.action == 'serve':
+        if args.name:
+            parser.error('Unexpected argument')
+        serve(path, idle=args.idle_seconds)
+        return
+    if bool(args.name) != (args.action in ('run', 'submit', 'result', 'restore')):
+        parser.error('Expected run NAME, submit TASK, result ID, restore ID, status or list')
+    if args.action == 'submit' and not valid_task(args.name):
+        parser.error('Expected one trimmed printable task of 1 to 800 UTF-16 units')
+    startup = None
+    if args.action == 'start':
+        startup = start(path, args.discard, args.idle_seconds)
+        args.action = 'status'
+    if args.action == 'stop' and not path.exists():
+        print(json.dumps(dict(state='already_stopped')))
+        return
+    if not path.exists() and args.action == 'status':
+        print(json.dumps(dict(state='offline', hint='Run start')))
+        return 2
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError('Missing session key')
+    if args.stdin and request(key, 'status').get('guarded') is not True:
+        raise SystemExit('Standard input requires the guarded adapter')
+    try:
+        response = request(key, ' '.join(filter(None, [args.action, args.name])))
+    except ConnectionRefusedError:
+        if args.action != 'status':
+            raise
+        print(json.dumps(dict(state='offline', hint='Connection refused. Run start')))
+        return 2
+    if startup:
+        response['server'] = startup
+    if args.action == 'stop' and response.get('state') == 'stopping':
+        if response.get('running'):
+            print(json.dumps(response))
+            return 0
+        for _ in range(50):
+            if not path.exists():
+                print(json.dumps(dict(state='stopped')))
+                return
+            time.sleep(0.1)
+        raise SystemExit('Stop unconfirmed')
+    print(json.dumps(response, ensure_ascii=True))
+    if args.action == 'restore':
+        return 0 if response.get('state') == 'restored' else 2
+    if args.action in ('run', 'submit', 'result'):
+        return 0 if response.get('state') == 'result' else 2
+    return 0 if response.get('state') in ('jobs','queue') or 'ready' in response or (
+        args.action == 'status' and response.get('state') == 'busy') else 2
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, EOFError, subprocess.SubprocessError) as error:
+        sys.exit(f'{type(error).__name__}: check session and CLI. Never repeat uncertain work.')

@@ -87,3 +87,13 @@ Without the SDK or readable events, silence is measured from the last observed
 increase or the submission attempt. Even a long silent command can return
 unconfirmed with idle_timeout=true. This neither cancels desktop work nor
 changes queue expiry or --idle-seconds.
+
+## APM package
+
+From a reviewed checkout use `apm install -g . --target codex,claude`. Installation does not launch the server. On Windows and WSL the skill prefers Skydive for desktop actions and starts it once if offline. The user approves Windows UAC.
+
+Edit `.apm/skills/skydive-server/SKILL.md` here. Refresh packaged runtime copies with `python -B test_package.py --refresh` and run `python -B -m unittest discover` before release.
+
+## Startup recovery
+
+`start` authenticates the existing server. After a refused connection and a free port check, the replacement server must bind before replacing the stale key. Concurrent starts, invalid files, failed authentication and occupied ports block a second launch. Check status and the owner of port 47826. Leave the session file intact. Check outstanding work in the app before continuing. Never replay an uncertain submission.

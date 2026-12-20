@@ -145,7 +145,9 @@ class Tests(unittest.TestCase):
         self.assertNotIn('powershell', script)
         self.assertNotIn('runas', script)
 
-    def test_start(self):
+    @patch.object(s, 'available_port')
+    @patch.object(s, 'request', return_value={'state':'queue'})
+    def test_start(self, request, port):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch:
             path = Path(tmp)/'key'
             launch.side_effect = lambda discard, idle: path.write_bytes(secrets.token_bytes(32))
@@ -158,6 +160,49 @@ class Tests(unittest.TestCase):
             launch.side_effect = SystemExit('declined')
             with self.assertRaises(SystemExit):
                 s.start(path)
+            self.assertFalse(path.exists())
+
+    def test_start_recovery(self):
+        with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch, patch.object(
+                s, 'request') as probe, patch.object(s, 'available_port') as port:
+            path = Path(tmp)/'session'
+            old = secrets.token_bytes(32)
+            path.write_bytes(old)
+            with s.startup_lock(path), self.assertRaisesRegex(SystemExit, 'in progress'):
+                s.start(path)
+            for error in (ValueError(), TimeoutError()):
+                probe.side_effect = error
+                with self.assertRaisesRegex(SystemExit, 'authenticate'):
+                    s.start(path)
+            probe.side_effect = ConnectionRefusedError()
+            port.side_effect = SystemExit('Port occupied')
+            with self.assertRaisesRegex(SystemExit, 'Port occupied'):
+                s.start(path)
+            launch.assert_not_called()
+            self.assertEqual(path.read_bytes(), old)
+            port.side_effect = None
+            probe.side_effect = [ConnectionRefusedError(), {'state':'queue'}]
+            launch.side_effect = lambda *_: path.write_bytes(secrets.token_bytes(32))
+            self.assertEqual(s.start(path), 'started')
+            launch.assert_called_once()
+            self.assertTrue(all(c.args[1] == 'queue' for c in probe.call_args_list))
+
+    def test_replace_after_binding(self):
+        with TemporaryDirectory() as tmp, patch.object(s, 'Server') as server, patch.object(
+                s, 'write_key', side_effect=lambda p,k: p.write_bytes(k)):
+            path = Path(tmp)/'session'
+            old = secrets.token_bytes(32)
+            path.write_bytes(old)
+            server.side_effect = OSError()
+            with self.assertRaises(OSError):
+                s.serve(path, background=True)
+            self.assertEqual(path.read_bytes(), old)
+            server.side_effect = None
+            def finish(idle):
+                self.assertNotEqual(path.read_bytes(), old)
+                return True
+            server.return_value.__enter__.return_value.expired.side_effect = finish
+            s.serve(path, background=True)
             self.assertFalse(path.exists())
 
     @unittest.skipUnless(s.os.name == 'nt', 'Windows launch arguments')
