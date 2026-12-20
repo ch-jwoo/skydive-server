@@ -6,7 +6,7 @@ A local Windows session broker for [Wangnov Skydive CLI v0.3.0](https://github.c
 
 This is an independent community project. It is unaffiliated with OpenAI and Wangnov. It relies on Windows UI Automation and an internal local task database. App updates may break it. Check the terms that apply to your account and use it only on desktops you are authorized to control.
 
-**Read [SECURITY.md](SECURITY.md) before starting.** Only use a trusted, single-user machine. All processes able to read the session key share access. Dynamic mode lets them request desktop actions. Do not expose the port, use a shared account, or let untrusted agents edit the installation.
+**Read [SECURITY.md](SECURITY.md) before starting.** Only use a trusted, single-user machine. All processes able to read the session key share access. They can all request desktop actions. Do not expose the port, use a shared account, or let untrusted agents edit the installation.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ python -I skydive_server.py list
 python -I skydive_server.py status
 ```
 
-Approve the Windows UAC prompt yourself. Only start requests elevation. It starts a background process with check jobs. It does not submit a task. For foreground use without elevation, use `serve --check-only` and stop with Ctrl+C. If access is denied, leave security settings intact. An existing session keeps its mode until stopped.
+Approve the Windows UAC prompt yourself. Only start requests elevation. It starts a background process that accepts tasks immediately. It does not submit a task. For foreground use without elevation, use `serve` and stop with Ctrl+C. If access is denied, leave security settings intact.
 
 Hide sensitive windows. Only when can_submit is true, optionally run the following once. It can consume account allowance.
 
@@ -36,10 +36,10 @@ python -I skydive_server.py stop
 
 Expected result: state=result, request_matched=true and text=SKY-SERVER-7391. Verify real desktop outcomes independently. On uncertain delivery use `result ID` with the original ticket. Never resubmit automatically. A disconnected client may leave a task running. Stop waits for the current request and cannot cancel work already submitted to Skydive.
 
-## Choose a session policy
+## Shared session
 
-- Default: check and, in guarded mode, check-draft. Add reviewed, repeatable jobs at startup with `--job title "Read the current window title"`. Use `run title` later. Jobs are shared.
-- Dynamic: explicitly opt in with `start --dynamic --idle-seconds 600`. Each authenticated client can use `submit "Read the active window title"`. No per-request consent dialog is provided. Use only on a fully trusted host.
+- Every authenticated client can use `submit "Read the active window title"` immediately after startup. There is no per-request consent dialog.
+- Three minutes after the last confirmed completion or failure, the server requests a normal close of the visible Skydive window if the app is idle and the composer is empty. Pending or queued work prevents closing. The server stays available until its own idle expiry.
 - With guarded=true, use `sh ./wsl-client.sh submit --stdin < request.txt` to keep the task out of client and adapter arguments. Input is one trimmed printable UTF-8 line, up to 800 UTF-16 units, with no leading hyphen. Avoid secrets even with stdin.
 - Default idle expiry is one hour. Finishing a job or restore resets it. Read-only checks do not. The allowed range is 60–86400 seconds. Stop explicitly after use.
 
@@ -63,7 +63,7 @@ An explicit `run check-draft` submits one harmless check. With an empty composer
 
 ## Queue and usage limits
 
-For a short trusted session, start with `start --dynamic --idle-seconds 180`.
+Start the shared server with `sh ./wsl-client.sh start`. When status reports `state=busy`, `running=true` and `accepting=true`, submit once to join the queue.
 Give each task a stopping condition, e.g. “Read the title once, report it and finish. Do not monitor.”
 Submit once per client and keep the connection open. Authenticated jobs run in FIFO order.
 Use `queue` (WSL: `sh ./wsl-client.sh queue`) to inspect running and queued counts.

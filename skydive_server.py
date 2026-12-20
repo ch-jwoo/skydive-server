@@ -93,6 +93,39 @@ def verified(exe, digest):
         yield
 
 
+def close_skydive_window():
+    """Request a normal close only for the packaged Skydive window on this desktop."""
+    from ctypes import wintypes as w
+    user = ctypes.WinDLL('user32')
+    kernel = ctypes.WinDLL('kernel32')
+    user.FindWindowW.restype = w.HWND
+    kernel.OpenProcess.restype = w.HANDLE
+    hwnd = w.HWND(user.FindWindowW('WinUIDesktopWin32WindowClass', 'Skydive'))
+    if not hwnd or not user.IsWindowVisible(hwnd):
+        return
+    pid = w.DWORD()
+    user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    handle = w.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+    if not handle:
+        return
+    try:
+        family = ctypes.create_unicode_buffer(256)
+        size = w.DWORD(len(family))
+        if kernel.GetPackageFamilyName(handle, ctypes.byref(size), family) != 0:
+            return
+        path = ctypes.create_unicode_buffer(32768)
+        size = w.DWORD(len(path))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+            return
+        owner = w.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if (family.value == 'OpenAI.Codex_2p2nqsd0c76g0' and owner.value == pid.value
+                and Path(path.value).name.lower() == 'skydive.exe'):
+            user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def cli(*args):
     exe = Path.home()/'.local/bin/skydive.exe'
     with verified(exe, SHA256):
@@ -169,8 +202,7 @@ def ready(status, guarded=False):
 
 
 class Session:
-    def __init__(self, tasks, invoke=cli, *, dynamic=False):
-        self.dynamic = dynamic
+    def __init__(self, tasks, invoke=cli):
         self.tasks = dict(tasks)
         self.invoke = invoke
         self.guarded = isinstance(invoke, Dispatch)
@@ -178,6 +210,7 @@ class Session:
             self.tasks.setdefault('check-draft', CHECK)
         self.pending = None
         self.ids = set()
+        self.close_at = None
         self.stopping = False
 
     def handle(self, command, *, wait_ready=None, before_send=None):
@@ -185,13 +218,13 @@ class Session:
             self.stopping = True
             return dict(state='stopping')
         if command == 'list':
-            return dict(state='jobs', names=sorted(self.tasks), dynamic=self.dynamic)
+            return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
         if command == 'status':
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
             status = self.invoke('status')
             return dict(status, blocked=self.pending is not None, elevated=admin,
                         can_submit=self.pending is None and ready(status, self.guarded),
-                        dynamic=self.dynamic, guarded=self.guarded)
+                        dynamic=True, guarded=self.guarded)
         if command.startswith('restore '):
             ticket = command[8:]
             if not self.guarded or not re.fullmatch('ZK[0-9]{6}', ticket):
@@ -208,8 +241,6 @@ class Session:
                 return dict(state='unconfirmed')
         elif command.startswith(('run ', 'submit ')):
             if command.startswith('submit '):
-                if not self.dynamic:
-                    return dict(state='dynamic_disabled')
                 task = command[7:]
                 if not valid_task(task):
                     return dict(state='invalid_task')
@@ -250,6 +281,7 @@ class Session:
                 if isinstance(self.invoke, Dispatch):
                     result['draft_cleanup'] = self.invoke.finish(ticket)
                 self.pending = None
+                self.close_at = time.monotonic() + 180
             return result
         return dict(state='unconfirmed', id=ticket, reason=result.get('reason', result.get('state')))
 
@@ -340,6 +372,27 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         finally:
             self.admission.release()
 
+    def close_if_idle(self):
+        with self.changed:
+            session = self.session
+            if (session.close_at is None or time.monotonic() < session.close_at
+                    or self.active or self.waiting or session.stopping or session.pending is not None):
+                return
+            self.active = 'idle-check'
+            session.close_at = None
+        try:
+            status = session.invoke('status')
+            with self.changed:
+                if (not self.waiting and not session.stopping and status.get('state') == 'idle'
+                        and ready(status)):
+                    close_skydive_window()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            with self.changed:
+                self.active = None
+                self.changed.notify_all()
+
     def expired(self, idle):
         with self.changed:
             if not self.active and not self.waiting and time.monotonic()-self.last_activity >= idle:
@@ -365,7 +418,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
             if self.session.stopping:
                 return dict(state='stopping', submitted=False)
             if command == 'status' and (self.active or self.waiting):
-                return dict(state='busy', can_submit=False, dynamic=self.session.dynamic,
+                return dict(state='busy', can_submit=False, dynamic=True,
                             guarded=self.session.guarded, **self.queue_info())
             if not is_job and (self.active or self.waiting):
                 return dict(state='busy', **self.queue_info())
@@ -478,25 +531,10 @@ def valid_task(task):
             and task.isprintable() and len(task.encode('utf-16-le')) <= 1600)
 
 
-def register(tasks, name, task):
-    if (not re.fullmatch('[a-z][a-z0-9_-]{0,31}', name) or name in tasks
-            or not valid_task(task)):
-        raise ValueError('Invalid job name or task')
-    tasks[name] = task
-
-
-def serve(path, check, background=False, jobs=(), dynamic=False, digest=None, discard=None, idle=3600):
-    tasks = {'check': CHECK} if check else {}
-    for name, task in jobs:
-        register(tasks, name, task)
-    if not check:
-        if not sys.stdin.isatty():
-            raise ValueError('Interactive registration required')
-        while name := input('Job name (Enter to start): '):
-            register(tasks, name, input('Approved task: '))
+def serve(path, background=False, digest=None, discard=None, idle=3600):
     key = secrets.token_bytes(32)
     invoke = Dispatch(digest) if digest else cli
-    with Server(Session(tasks, invoke, dynamic=dynamic), key) as server:
+    with Server(Session({'check': CHECK}, invoke), key) as server:
         if discard:
             adapter(digest, 'clear', discard)
         write_key(path, key)
@@ -506,6 +544,7 @@ def serve(path, check, background=False, jobs=(), dynamic=False, digest=None, di
             server.timeout = 0.5
             while not server.expired(idle):
                 server.handle_request()
+                server.close_if_idle()
         finally:
             path.unlink(missing_ok=True)
 
@@ -542,7 +581,7 @@ def build_adapter(src):
         return subprocess.check_output([sys.executable, '-I', str(Path(folder)/'build.py')], timeout=60)
 
 
-def elevate(jobs, dynamic=False, discard=None, idle=3600):
+def elevate(discard=None, idle=3600):
     # Bind the elevated process to exactly the reviewed bytes at launch.
     source = Path(__file__).resolve()
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -556,8 +595,7 @@ def elevate(jobs, dynamic=False, discard=None, idle=3600):
         "exec(compile(b,str(p),'exec'),{'__name__':'__main__','__file__':str(p)})"
     )
     exe = Path(sys._base_executable).resolve()
-    options = [item for name, task in jobs for item in ('--job', name, task)]
-    options.extend(['--idle-seconds', str(idle)])
+    options = ['--idle-seconds', str(idle)]
     build = source.parent/'windows/build.py'
     if build.is_file() and sdk_available():
         output = build_adapter(build.parent)
@@ -569,8 +607,6 @@ def elevate(jobs, dynamic=False, discard=None, idle=3600):
             options.extend(['--discard', discard])
     elif discard:
         raise SystemExit('Adapter unavailable. Existing draft preserved.')
-    if dynamic:
-        options.append('--dynamic')
     params = subprocess.list2cmdline(['-I', '-S', '-c', loader, str(source), digest,
                                      os.environ['LOCALAPPDATA'], *options])
     shell = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteW
@@ -580,17 +616,13 @@ def elevate(jobs, dynamic=False, discard=None, idle=3600):
         raise SystemExit('Windows approval declined or launch failed. No retry.')
 
 
-def start(path, jobs=(), dynamic=False, discard=None, idle=3600):
+def start(path, discard=None, idle=3600):
     if path.exists():
-        if jobs or discard:
-            raise SystemExit('Session already exists. Jobs unchanged. Stop it first.')
+        if discard:
+            raise SystemExit('Session already exists. Stop it first.')
         return 'already_running'
-    approved = {'check': CHECK}
-    for name, task in jobs:
-        register(approved, name, task)
-    if dynamic:
-        print('Dynamic access allows local session key holders to request desktop actions.', file=sys.stderr)
-    elevate(jobs, dynamic, discard, idle)
+    print('Local session key holders can request desktop actions.', file=sys.stderr)
+    elevate(discard, idle)
     for _ in range(150):
         if path.is_file() and path.stat().st_size == 32:
             return 'started'
@@ -613,10 +645,6 @@ def main():
     parser.add_argument('--idle-seconds', type=int, default=3600)
     parser.add_argument('--adapter', help=argparse.SUPPRESS)
     parser.add_argument('--discard', help='Clear only an explicitly identified unsent ticket at startup')
-    parser.add_argument('--dynamic', action='store_true',
-                        help='Accept new Skydive tasks from local session key holders')
-    parser.add_argument('--check-only', action='store_true')
-    parser.add_argument('--job', nargs=2, action='append', default=[], metavar=('NAME','TASK'))
     args = parser.parse_args()
     if not 60 <= args.idle_seconds <= 86400:
         parser.error('Idle timeout must be between 60 and 86400 seconds')
@@ -628,31 +656,27 @@ def main():
         parser.error('Internal adapter option')
     if args.discard and (args.action not in ('start', 'background') or not re.fullmatch('ZK[0-9]{6}', args.discard)):
         parser.error('Invalid recovery ticket')
-    if args.dynamic and args.action not in ('start', 'background'):
-        parser.error('--dynamic requires start')
-    if args.job and args.action not in ('start', 'background'):
-        parser.error('Register jobs at startup only')
     if os.name != 'nt':
         parser.error('Run via Windows Python, including from WSL')
     path = Path(os.environ['LOCALAPPDATA'])/'skydive-server.session'
     if args.action == 'background':
         if not ctypes.windll.shell32.IsUserAnAdmin():
             raise SystemExit('Administrator approval required')
-        serve(path, True, background=True, jobs=args.job, dynamic=args.dynamic,
+        serve(path, background=True,
               digest=args.adapter, discard=args.discard, idle=args.idle_seconds)
         return
     if args.action == 'serve':
         if args.name:
             parser.error('Unexpected argument')
-        serve(path, args.check_only, idle=args.idle_seconds)
+        serve(path, idle=args.idle_seconds)
         return
-    if args.check_only or bool(args.name) != (args.action in ('run', 'submit', 'result', 'restore')):
+    if bool(args.name) != (args.action in ('run', 'submit', 'result', 'restore')):
         parser.error('Expected run NAME, submit TASK, result ID, restore ID, status or list')
     if args.action == 'submit' and not valid_task(args.name):
         parser.error('Expected one trimmed printable task of 1 to 800 UTF-16 units')
     startup = None
     if args.action == 'start':
-        startup = start(path, args.job, args.dynamic, args.discard, args.idle_seconds)
+        startup = start(path, args.discard, args.idle_seconds)
         args.action = 'status'
     if args.action == 'stop' and not path.exists():
         print(json.dumps(dict(state='already_stopped')))
@@ -660,20 +684,11 @@ def main():
     key = path.read_bytes()
     if len(key) != 32:
         raise ValueError('Missing session key')
-    if args.action == 'submit':
-        capabilities = request(key, 'list')
-        if args.stdin and request(key, 'status').get('guarded') is not True:
-            raise SystemExit('Standard input requires the guarded adapter')
-        if capabilities.get('dynamic') is not True:
-            print(json.dumps(dict(state='dynamic_disabled', hint='Restart with start --dynamic')))
-            return 2
+    if args.stdin and request(key, 'status').get('guarded') is not True:
+        raise SystemExit('Standard input requires the guarded adapter')
     response = request(key, ' '.join(filter(None, [args.action, args.name])))
     if startup:
         response['server'] = startup
-        if args.dynamic and response.get('dynamic') is not True:
-            response['hint'] = 'Existing server unchanged. Restart with start --dynamic.'
-            print(json.dumps(response))
-            return 2
     if args.action == 'stop' and response.get('state') == 'stopping':
         if response.get('running'):
             print(json.dumps(response))

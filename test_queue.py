@@ -15,7 +15,7 @@ class QueueTests(unittest.TestCase):
         self.entered = threading.Event()
         self.release = threading.Event()
         self.key = secrets.token_bytes(32)
-        self.session = s.Session({}, self.desktop, dynamic=True)
+        self.session = s.Session({}, self.desktop)
         self.server = s.Server(self.session, self.key, ('127.0.0.1', 0))
         self.pool = ThreadPoolExecutor(8)
         self.loop = self.pool.submit(self.server.serve_forever, 0.02)
@@ -29,7 +29,7 @@ class QueueTests(unittest.TestCase):
 
     def desktop(self, action, task=''):
         if action == 'status':
-            return dict(ready=True, result_store=True, draft=False)
+            return dict(state="idle", ready=True, result_store=True, draft=False)
         self.calls.append((action, task))
         if task == 'first':
             self.entered.set()
@@ -129,6 +129,46 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(reply['idle_timeout'])
         self.assertEqual(reply['progress_updates'], 1)
         self.assertEqual(self.session.pending, 'ZK123456')
+
+    @patch.object(s, 'close_skydive_window')
+    def test_close_after_last_completion(self, close):
+        self.assertIsNone(self.session.close_at)
+        start = time.monotonic()
+        self.call('submit one')
+        self.assertGreaterEqual(self.session.close_at, start + 180)
+        self.assertLessEqual(self.session.close_at, time.monotonic() + 180)
+        self.session.close_at -= 179
+        self.server.close_if_idle()
+        close.assert_not_called()
+        self.call('submit two')
+        self.assertGreaterEqual(self.session.close_at, start + 180)
+        self.session.close_at -= 181
+        self.call('status')
+        self.server.close_if_idle()
+        self.server.close_if_idle()
+        close.assert_called_once_with()
+
+    @patch.object(s, 'close_skydive_window')
+    def test_no_close_during_work_or_uncertainty(self, close):
+        self.call('submit one')
+        work = self.hold()
+        self.session.close_at = 0
+        self.server.close_if_idle()
+        self.release.set()
+        work.result()
+        self.assertGreater(self.session.close_at, time.monotonic())
+        self.session.pending = 'unknown'
+        self.session.close_at = 0
+        self.server.close_if_idle()
+        close.assert_not_called()
+
+    @patch.object(s, 'close_skydive_window')
+    def test_no_close_with_draft_or_external_work(self, close):
+        for state, draft in [('idle', True), ('working', False), ('active', False)]:
+            self.session.close_at = 0
+            self.session.invoke = lambda action: dict(state=state, draft=draft, ready=True, result_store=True)
+            self.server.close_if_idle()
+        close.assert_not_called()
 
     def test_observers_do_not_prevent_idle_shutdown(self):
         self.server.last_activity -= 400

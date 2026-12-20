@@ -25,8 +25,6 @@ class Tests(unittest.TestCase):
 
     def test_dynamic(self):
         task = '한글 "창" & $PATH ; ' + '가'*300
-        self.assertEqual(self.session.handle('submit '+task)['state'], 'dynamic_disabled')
-        self.session.dynamic = True
         for bad in ('', 'a\nb', '--help', '😀'*401, ' task', 'task '):
             self.assertEqual(self.session.handle('submit '+bad)['state'], 'invalid_task')
         self.assertFalse(self.calls)
@@ -46,7 +44,7 @@ class Tests(unittest.TestCase):
                 'status': self.status, 'result': self.answer,
                 'prepare': dict(state='prepared', id='T1', request='exact')
             }[action])
-            session = s.Session({}, s.Dispatch('digest', invoke, ui), dynamic=True)
+            session = s.Session({}, s.Dispatch('digest', invoke, ui))
             result = session.handle('submit hello')
             self.assertEqual(ui.call_count, 3 if stage == 'posted' else 2)
             ui.assert_any_call('digest', 'submit', 'ZK123456', 'hello exact')
@@ -69,7 +67,7 @@ class Tests(unittest.TestCase):
             ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', 'posted', outcome])
             invoke = Mock(side_effect=lambda action, *args: status if action=='status'
                           else dict(self.answer, id='ZK123456'))
-            session = s.Session({}, s.Dispatch('digest', invoke, ui), dynamic=True)
+            session = s.Session({}, s.Dispatch('digest', invoke, ui))
             self.assertTrue(session.handle('status')['can_submit'])
             result = session.handle('submit hello')
             self.assertEqual(result['draft_cleanup'], outcome)
@@ -126,8 +124,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.session.handle('run test')['state'], 'not_ready')
         self.assertEqual(self.calls, [('status',)])
         for task in ('-flag', 'hello\nx', '😀'*401, ' bad'):
-            with self.assertRaises(ValueError):
-                s.register({}, 'safe', task)
+            self.assertFalse(s.valid_task(task))
 
     def test_latch(self):
         self.answer['request_matched'] = False
@@ -151,14 +148,11 @@ class Tests(unittest.TestCase):
     def test_start(self):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch:
             path = Path(tmp)/'key'
-            with self.assertRaises(ValueError):
-                s.start(path, [('check', 'other')])
-            launch.assert_not_called()
-            launch.side_effect = lambda jobs, dynamic, discard, idle: path.write_bytes(secrets.token_bytes(32))
+            launch.side_effect = lambda discard, idle: path.write_bytes(secrets.token_bytes(32))
             self.assertEqual(s.start(path), 'started')
             self.assertEqual(s.start(path), 'already_running')
             with self.assertRaises(SystemExit):
-                s.start(path, [('new', 'hello')])
+                s.start(path, discard='ZK123456')
             launch.assert_called_once()
             path.unlink()
             launch.side_effect = SystemExit('declined')
@@ -171,15 +165,15 @@ class Tests(unittest.TestCase):
         with patch.object(s, 'sdk_available', return_value=False), patch.object(s.ctypes, 'WinDLL') as lib:
             launch = lib.return_value.ShellExecuteW
             launch.return_value = 33
-            s.elevate([('title', '제목 "hello world"')])
+            s.elevate()
             _, verb, exe, params, cwd, show = launch.call_args.args
             self.assertEqual((verb, show), ('runas', 0))
             self.assertEqual(Path(exe).parent, Path(cwd))
-            self.assertIn('--job title', params)
+            self.assertNotIn('--job', params)
             self.assertIn('-I -S -c', params)
             launch.return_value = 5
             with self.assertRaises(SystemExit):
-                s.elevate([])
+                s.elevate()
 
     def test_transport(self):
         key = secrets.token_bytes(32)
@@ -195,7 +189,6 @@ class Tests(unittest.TestCase):
                     jobs = [workers.submit(s.request, key, 'run test', addr) for _ in range(3)]
                     self.assertEqual([j.result()['text'] for j in jobs], ['ok']*3)
                 self.assertEqual(self.calls, [('status',), ('run', 'hello')]*3)
-                self.session.dynamic = True
                 task = '한글' * 400
                 self.assertEqual(s.request(key, 'submit '+task, addr)['text'], 'ok')
                 self.assertEqual(self.calls[-1], ('run', task))

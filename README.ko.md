@@ -8,7 +8,7 @@ Windows x64의 같은 사용자 계정에 검증한 skydive.exe를 홈의 .local
 
 ```powershell
 $python = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-& $python -I ./skydive_server.py serve --check-only
+& $python -I ./skydive_server.py serve
 ```
 
 다른 Windows 터미널에서 같은 Python 변수를 지정하고 확인합니다.
@@ -20,11 +20,9 @@ $python = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
 
 WSL에서는 명시적 Windows 연동으로 `sh ./wsl-client.sh list`와 `sh ./wsl-client.sh status`를 사용합니다. wslpath, PATH의 uv.exe와 Windows uv APM Python이 필요합니다. Linux 서버와 macOS는 지원하지 않습니다.
 
-can_submit이 true일 때만 제출합니다. 사용자 허가 후 한 번만 `sh ./wsl-client.sh run check`를 실행하면 계정 사용량이 발생할 수 있습니다. state=result, request_matched=true, text=SKY-SERVER-7391을 모두 확인합니다. Windows에서도 같은 인수를 씁니다. access_denied이면 자동 제출을 중단합니다. 일반 권한 서버도 동일한 Windows 접근 제한을 받습니다. 권한이 필요한 경우 사용자가 직접 검토하고 승인한 신뢰 가능한 Windows 로컬 복사본과 인터프리터만 사용합니다. 에이전트가 수정 가능한 체크아웃을 관리자 권한으로 실행하지 마세요.
+진단은 can_submit이 true일 때만 실행합니다. 사용자 허가 후 한 번만 `sh ./wsl-client.sh run check`를 실행하면 계정 사용량이 발생할 수 있습니다. state=result, request_matched=true, text=SKY-SERVER-7391을 모두 확인합니다. Windows에서도 같은 인수를 씁니다. access_denied이면 자동 제출을 중단합니다. 일반 권한 서버도 동일한 Windows 접근 제한을 받습니다. 권한이 필요한 경우 사용자가 직접 검토하고 승인한 신뢰 가능한 Windows 로컬 복사본과 인터프리터만 사용합니다. 에이전트가 수정 가능한 체크아웃을 관리자 권한으로 실행하지 마세요.
 
 ## 공유와 종료
-
-Ctrl+C로 정지한 뒤 `serve`만 실행하면 콘솔에서 작업 이름(영문 소문자 시작, 숫자와 _ 또는 - 포함 최대 32자)과 한 줄 요청을 등록할 수 있습니다. 빈 이름을 입력하면 서버가 시작됩니다. `run 이름`으로 모든 클라이언트에서 같은 작업을 반복할 수 있습니다. 실행 시점의 화면이 바뀔 수 있으므로 반복해도 안전한 조회 작업만 등록합니다. 자격 증명, 삭제, 결제, 메시지 전송, 권한 변경과 명령 실행은 등록하지 않습니다. 새 작업은 서버 재시작 후 등록합니다.
 
 Windows 127.0.0.1:47826에서 한 번에 한 요청만 처리합니다. Windows 사용자 프로필의 LOCALAPPDATA/skydive-server.session에 매번 새 임시 키를 만들고 정상 종료 시 제거합니다. 사용자 전용 ACL이 적용된 기본 로컬 프로필에서만 사용하세요. 키에 접근 가능한 모든 프로세스가 작업을 실행하고 결과를 읽을 수 있습니다. Orca 전용 인증이나 세션 간 결과 격리는 제공하지 않습니다. HMAC으로 요청과 응답을 인증하며 본문은 암호화하지 않습니다. 원격 공개나 포트 전달을 하지 마세요. 중단 후 파일이 남으면 해당 서버가 종료됐는지 확인하고 잔여 키만 정리합니다.
 
@@ -39,26 +37,24 @@ Windows 127.0.0.1:47826에서 한 번에 한 요청만 처리합니다. Windows 
 - WSL에서 `sh ./wsl-client.sh start`
 - Windows PowerShell에서 `& (Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe') -I ./skydive_server.py start`
 
-기본 등록은 check이며 보호 모드에는 check-draft도 있습니다. 실제 제출은 하지 않습니다. 읽기 작업을 추가하려면 시작 명령에 `--job title "Read the current window title only"`처럼 이름과 요청을 붙입니다. 여러 번 지정할 수 있습니다. 명령줄과 셸 기록에 남으므로 기밀을 넣지 마세요. 같은 사용자 프로필에서 키를 읽을 수 있는 모든 프로그램이 등록된 작업을 호출하거나 서버를 중지할 수 있습니다.
+시작하면 모든 인증된 세션에서 바로 새 요청을 받을 수 있습니다. 시작 자체는 작업을 제출하지 않습니다. 같은 사용자 프로필에서 키를 읽을 수 있는 모든 프로그램이 작업을 요청하거나 서버를 중지할 수 있습니다.
 
-승인 후 동일 계정의 Python에서 시작 시점의 서버 코드 해시를 재검사하고 백그라운드로 실행합니다. 이 검사는 시작 전 수정된 소스나 인터프리터의 신뢰를 보장하지 않습니다. 신뢰할 수 있는 Windows Python과 검토한 배포본을 사용하세요. 기존 세션이 있으면 새로 상승시키지 않고 상태를 반환합니다. 새 작업을 등록하려면 먼저 종료합니다. `elevated=true`와 `ready=true`를 각각 확인하세요. 승인 거절이나 시간 초과 후 자동 재시도하지 않습니다.
+승인 후 동일 계정의 Python에서 시작 시점의 서버 코드 해시를 재검사하고 백그라운드로 실행합니다. 이 검사는 시작 전 수정된 소스나 인터프리터의 신뢰를 보장하지 않습니다. 신뢰할 수 있는 Windows Python과 검토한 배포본을 사용하세요. 기존 세션이 있으면 새로 상승시키지 않고 상태를 반환합니다. `elevated=true`와 `ready=true`를 각각 확인하세요. 승인 거절이나 시간 초과 후 자동 재시도하지 않습니다.
 
 시작 명령의 start 대신 status, list, stop을 사용합니다. 명령 실행 창을 닫아도 백그라운드 세션은 유지되므로 사용 후 반드시 stop으로 종료합니다. stop은 실행 중인 CLI 요청이 끝나야 처리됩니다.
 
-WSL 클라이언트는 Windows Python을 직접 호출합니다. PowerShell을 열지 않습니다. 관리자 승인은 서버가 없을 때 사용자가 명시적으로 요청한 start에서만 요청합니다. run, list, status, result, stop은 서버를 시작하지 않습니다. 등록되지 않은 작업은 denied로 종료하며 별도 관리자 CLI, 브리지, PowerShell로 재시도하지 않습니다.
+WSL 클라이언트는 Windows Python을 직접 호출합니다. PowerShell을 열지 않습니다. 관리자 승인은 서버가 없을 때 사용자가 명시적으로 요청한 start에서만 요청합니다. run, list, status, result, stop은 서버를 시작하지 않습니다.
 
-## 동적 작업 제출
-
-등록 없이 새 요청을 보내려면 최초 시작 시 `sh ./wsl-client.sh start --dynamic`을 사용합니다. Windows에서는 같은 Python 실행기에 `start --dynamic`을 전달합니다. 실행 중인 서버의 권한 범위는 바뀌지 않습니다. 이전 서버가 유휴 상태인지 확인한 후 stop으로 종료하고 새로 시작합니다. 기본 start는 기존 등록 작업 전용입니다.
+## 작업 제출
 
 ```sh
 sh ./wsl-client.sh status
 sh ./wsl-client.sh submit 'Return exactly SKY-EXAMPLE. Do not open or change anything.'
 ```
 
-dynamic=true와 can_submit=true를 확인합니다. submit은 이름을 등록하지 않고 한 줄 요청을 기존 Skydive CLI에 한 인자로 전달합니다. 앞뒤 공백이나 선행 하이픈 없이 최대 800 UTF-16 단위까지 허용합니다. 작업마다 셸을 실행하거나 권한을 요청하지 않습니다. 성공 여부는 state=result, request_matched=true와 실제 결과로 확인합니다. 불확실하면 같은 ID로 result를 조회하고 다시 제출하지 않습니다.
+유휴 상태에서는 can_submit=true를 확인합니다. 다른 세션이 작업 중이면 state=busy, running=true, accepting=true일 때 대기열에 제출할 수 있습니다. submit은 이름을 등록하지 않고 한 줄 요청을 기존 Skydive CLI에 한 인자로 전달합니다. 앞뒤 공백이나 선행 하이픈 없이 최대 800 UTF-16 단위까지 허용합니다. 작업마다 셸을 실행하거나 권한을 요청하지 않습니다. 성공 여부는 state=result, request_matched=true와 실제 결과로 확인합니다. 불확실하면 같은 ID로 result를 조회하고 다시 제출하지 않습니다.
 
-동적 모드에서는 세션 키를 읽을 수 있는 같은 계정의 프로그램도 임의의 Skydive 작업을 요청할 수 있습니다. Orca 전용 인증은 없습니다. 서버는 내용을 심사하지 않습니다. 민감한 창을 숨기고 신뢰하는 로컬 환경에서만 사용하며 작업이 끝나면 stop으로 종료하세요. 요청은 명령줄과 앱 기록에 남을 수 있습니다.
+세션 키를 읽을 수 있는 같은 계정의 프로그램도 임의의 Skydive 작업을 요청할 수 있습니다. Orca 전용 인증은 없습니다. 서버는 내용을 심사하지 않습니다. 민감한 창을 숨기고 신뢰하는 로컬 환경에서만 사용하며 작업이 끝나면 stop으로 종료하세요. 요청은 명령줄과 앱 기록에 남을 수 있습니다.
 
 ## Windows 초안 보호와 자동 제출
 
@@ -89,7 +85,7 @@ run check-draft는 무해한 응답 테스트 한 건을 실행합니다. 빈 �
 
 ## 여러 세션에서 쓰고 제때 끝내기
 
-1. 짧은 작업은 서버 시작 시 `start --dynamic --idle-seconds 180`으로 유휴 시간을 3분으로 지정할 수 있습니다. 신뢰하는 환경에서만 동적 제출을 켜세요. 이미 실행 중이면 설정이 유지됩니다.
+1. `sh ./wsl-client.sh start`로 서버를 실행합니다. 마지막 작업의 완료 또는 실패가 확인되고 3분이 지나면 서버가 Skydive 창에 정상 종료를 요청합니다. 다음 작업이 끝나면 3분을 다시 셉니다. 대기 중이거나 미확정인 요청, 진행 중인 작업 또는 초안이 있으면 창을 닫지 않습니다. 서버 자체의 유휴 만료는 별도입니다.
 2. 요청에 종료 조건을 넣으세요. 예를 들어 “현재 창 제목을 한 번 읽고 답한 뒤 즉시 종료해. 추가 감시나 반복은 하지 마.”처럼 범위와 횟수를 정합니다.
 3. 세션마다 한 번만 제출하고 연결을 유지하세요. 인증 후 대기열에 들어간 순서대로 하나씩 실행합니다. Windows 클라이언트의 `queue` 또는 WSL의 `sh ./wsl-client.sh queue`로 실행 여부와 대기 건수를 봅니다. 최대 16건 대기하며 15분을 넘기면 미제출로 반환합니다. 대기 중 연결이 끊긴 요청은 건너뜁니다.
 4. 각 연결에 결과와 request_id, queue_wait_ms를 돌려줍니다. 결과가 확인되면 바로 보고하고 감시를 끝내세요. 같은 티켓에서 새 진행 신호가 관찰될 때마다 3분 대기를 다시 시작합니다. 개별 CLI 호출 때문에 더 걸릴 수 있습니다. 미확정이면 원래 세션에 상태와 가능한 경우 티켓을 알리고 재제출하지 마세요. 후속 제출은 보류되며 `result ID`로 확인합니다.
