@@ -77,7 +77,7 @@ class Tests(unittest.TestCase):
     @unittest.skipUnless(s.os.name == 'nt', 'Windows key and executable protection')
     def test_windows_files(self):
         with TemporaryDirectory() as tmp:
-            path = Path(tmp)/'session'
+            path = Path(tmp).resolve()/'session'
             s.write_key(path, b'x'*32)
             with self.assertRaises(OSError):
                 s.write_key(path, b'y'*32)
