@@ -1,0 +1,80 @@
+# skydive-server
+
+Windows에서 [Wangnov Skydive CLI v0.3.0](https://github.com/Wangnov/skydive-cli/releases/tag/v0.3.0)을 공유하는 세션 서버입니다. Python 3.10 이상 표준 라이브러리만 씁니다. upstream 수정, MCP, 서비스 설치와 자동 권한 상승은 없습니다.
+
+## 실행
+
+Windows x64의 같은 사용자 계정에 검증한 skydive.exe를 홈의 .local/bin에 설치합니다. 공식 앱을 열고 민감한 창과 초안을 정리합니다. PowerShell 7에서 저장소 루트로 이동합니다. 아래 예시는 uv로 설치한 APM Python을 사용합니다.
+
+```powershell
+$python = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
+& $python -I ./skydive_server.py serve --check-only
+```
+
+다른 Windows 터미널에서 같은 Python 변수를 지정하고 확인합니다.
+
+```powershell
+& $python -I ./skydive_server.py list
+& $python -I ./skydive_server.py status
+```
+
+WSL에서는 명시적 Windows 연동으로 `sh ./wsl-client.sh list`와 `sh ./wsl-client.sh status`를 사용합니다. wslpath, PATH의 uv.exe와 Windows uv APM Python이 필요합니다. Linux 서버와 macOS는 지원하지 않습니다.
+
+ready와 result_store가 true이고 draft와 blocked가 false일 때만 제출합니다. 사용자 허가 후 한 번만 `sh ./wsl-client.sh run check`를 실행하면 계정 사용량이 발생할 수 있습니다. state=result, request_matched=true, text=SKY-SERVER-7391을 모두 확인합니다. Windows에서도 같은 인수를 씁니다. access_denied이면 자동 제출을 중단합니다. 일반 권한 서버도 동일한 Windows 접근 제한을 받습니다. 권한이 필요한 경우 사용자가 직접 검토하고 승인한 신뢰 가능한 Windows 로컬 복사본과 인터프리터만 사용합니다. 에이전트가 수정 가능한 체크아웃을 관리자 권한으로 실행하지 마세요.
+
+## 공유와 종료
+
+Ctrl+C로 정지한 뒤 `serve`만 실행하면 콘솔에서 작업 이름(영문 소문자 시작, 숫자와 _ 또는 - 포함 최대 32자)과 한 줄 요청을 등록할 수 있습니다. 빈 이름을 입력하면 서버가 시작됩니다. `run 이름`으로 모든 클라이언트에서 같은 작업을 반복할 수 있습니다. 실행 시점의 화면이 바뀔 수 있으므로 반복해도 안전한 조회 작업만 등록합니다. 자격 증명, 삭제, 결제, 메시지 전송, 권한 변경과 명령 실행은 등록하지 않습니다. 새 작업은 서버 재시작 후 등록합니다.
+
+Windows 127.0.0.1:47826에서 한 번에 한 요청만 처리합니다. Windows 사용자 프로필의 LOCALAPPDATA/skydive-server.session에 매번 새 임시 키를 만들고 정상 종료 시 제거합니다. 사용자 전용 ACL이 적용된 기본 로컬 프로필에서만 사용하세요. 키에 접근 가능한 모든 프로세스가 작업을 실행하고 결과를 읽을 수 있습니다. Orca 전용 인증이나 세션 간 결과 격리는 제공하지 않습니다. HMAC으로 요청과 응답을 인증하며 본문은 암호화하지 않습니다. 원격 공개나 포트 전달을 하지 마세요. 중단 후 파일이 남으면 해당 서버가 종료됐는지 확인하고 잔여 키만 정리합니다.
+
+실패나 시간 초과 후 자동 재시도하지 않습니다. 연결이 끊겨도 이미 보낸 작업은 실행될 수 있습니다. 같은 세션에서 `result ID`로 확인합니다. 불확실한 제출 후에는 일치하는 결과를 확인할 때까지 추가 제출이 잠깁니다. ID가 없으면 직접 앱을 확인합니다. 서버 종료로 이미 제출된 작업이 취소되지는 않습니다. 앱에서 직접 중지합니다.
+
+`python test_server.py`는 실제 데스크톱을 조작하지 않고 인증, 직렬화, 승인 범위와 제출 잠금을 검사합니다.
+
+## 관리자 백그라운드 세션
+
+사용자가 직접 검토한 복사본에서 아래 명령 하나를 실행합니다. Windows에서 표시하는 UAC는 사용자만 승인합니다. 관리자 PowerShell을 따로 열 필요가 없습니다. 작업 스케줄러, 서비스, 자동 시작이나 UAC 정책 변경은 없습니다.
+
+- WSL에서 `sh ./wsl-client.sh start`
+- Windows PowerShell에서 `& (Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe') -I ./skydive_server.py start`
+
+기본 등록은 check 한 개입니다. 실제 제출은 하지 않습니다. 읽기 작업을 추가하려면 시작 명령에 `--job title "Read the current window title only"`처럼 이름과 요청을 붙입니다. 여러 번 지정할 수 있습니다. 명령줄과 셸 기록에 남으므로 기밀을 넣지 마세요. 같은 사용자 프로필에서 키를 읽을 수 있는 모든 프로그램이 등록된 작업을 호출하거나 서버를 중지할 수 있습니다.
+
+승인 후 동일 계정의 Python에서 시작 시점의 서버 코드 해시를 재검사하고 백그라운드로 실행합니다. 이 검사는 시작 전 수정된 소스나 인터프리터의 신뢰를 보장하지 않습니다. 신뢰할 수 있는 Windows Python과 검토한 배포본을 사용하세요. 기존 세션이 있으면 새로 상승시키지 않고 상태를 반환합니다. 새 작업을 등록하려면 먼저 종료합니다. `elevated=true`와 `ready=true`를 각각 확인하세요. 승인 거절이나 시간 초과 후 자동 재시도하지 않습니다.
+
+시작 명령의 start 대신 status, list, stop을 사용합니다. 명령 실행 창을 닫아도 백그라운드 세션은 유지되므로 사용 후 반드시 stop으로 종료합니다. stop은 실행 중인 CLI 요청이 끝나야 처리됩니다.
+
+WSL 클라이언트는 Windows Python을 직접 호출합니다. PowerShell을 열지 않습니다. 관리자 승인은 서버가 없을 때 사용자가 명시적으로 요청한 start에서만 요청합니다. run, list, status, result, stop은 서버를 시작하지 않습니다. 등록되지 않은 작업은 denied로 종료하며 별도 관리자 CLI, 브리지, PowerShell로 재시도하지 않습니다.
+
+## 동적 작업 제출
+
+등록 없이 새 요청을 보내려면 최초 시작 시 `sh ./wsl-client.sh start --dynamic`을 사용합니다. Windows에서는 같은 Python 실행기에 `start --dynamic`을 전달합니다. 실행 중인 서버의 권한 범위는 바뀌지 않습니다. 이전 서버가 유휴 상태인지 확인한 후 stop으로 종료하고 새로 시작합니다. 기본 start는 기존 등록 작업 전용입니다.
+
+```sh
+sh ./wsl-client.sh status
+sh ./wsl-client.sh submit 'Return exactly SKY-EXAMPLE. Do not open or change anything.'
+```
+
+dynamic=true와 ready=true를 확인합니다. submit은 이름을 등록하지 않고 한 줄 요청을 기존 Skydive CLI에 한 인자로 전달합니다. 앞뒤 공백이나 선행 하이픈 없이 최대 800 UTF-16 단위까지 허용합니다. 작업마다 셸을 실행하거나 권한을 요청하지 않습니다. 성공 여부는 state=result, request_matched=true와 실제 결과로 확인합니다. 불확실하면 같은 ID로 result를 조회하고 다시 제출하지 않습니다.
+
+동적 모드에서는 세션 키를 읽을 수 있는 같은 계정의 프로그램도 임의의 Skydive 작업을 요청할 수 있습니다. Orca 전용 인증은 없습니다. 서버는 내용을 심사하지 않습니다. 민감한 창을 숨기고 신뢰하는 로컬 환경에서만 사용하며 작업이 끝나면 stop으로 종료하세요. 요청은 명령줄과 앱 기록에 남을 수 있습니다.
+
+## Windows 초안 보호와 자동 제출
+
+Windows .NET Framework 4.8 SDK의 x64 TlbImp와 Framework64 C# 컴파일러가 설치된 환경에서는 start가 관리자 승인 전에 windows/build.py로 UI Automation 도구를 빌드합니다. 빌드 결과는 사용자 LOCALAPPDATA 아래 skydive-server에 저장하고 서버가 호출할 때마다 시작 시 전달된 SHA-256과 대조합니다. 서버 상태의 guarded=true가 이 경로를 나타냅니다. SDK 또는 소스가 없는 설치에서는 기존 CLI run을 사용하며 자동 정리는 지원하지 않습니다. 빌드 실패 시 시작을 중단합니다.
+
+- 검증한 Windows 어댑터가 표준 입력으로 받은 문장으로 CLI 호환 티켓을 만들고 공식 앱, 빈 입력창, 포커스와 요청 해시를 확인합니다. 입력 후 잠시 포커스를 기다리고 해당 앱에 Enter 키다운이 전달되면 다시 누르지 않습니다. 같은 티켓으로 CLI wait를 실행합니다.
+- 전송하지 못한 것이 확실하면 동일한 입력창에서 요청 전체 해시를 두 번 대조해 자기 초안만 지웁니다. 완료된 작업도 같은 티켓의 결과가 확인된 경우만 잔여 문장을 정리합니다. 다른 초안이나 수정된 내용은 보존합니다. 전송이 불확실하면 잠금을 유지하고 result ID로만 조회합니다. not_sent는 전송 전 실패입니다.
+- 이전 서버의 미전송 초안 복구가 필요한 경우에만 시작할 때 --discard ID로 해당 티켓을 명시합니다. 같은 프로필에서 제출 기록이 없고 전체 문장이 일치해야 비웁니다. 키를 전역으로 보내거나 입력창을 무조건 지우지 않습니다.
+- windows/Native.cs, TaskStore.cs, Ticket.cs 및 수정한 Client.cs는 Wangnov/skydive-cli v0.3.0 커밋 e05e76bd8ad1e4aeedc973cbb2748b1545a4ad5f의 MIT 라이선스 코드입니다. windows/LICENSE.Wangnov를 함께 배포합니다. 원본 CLI의 티켓과 저장소 형식에 의존하므로 버전 변경 시 검증합니다.
+
+## 공개 배포판 보안
+
+OpenAI 또는 Wangnov가 지원하거나 인증한 제품이 아닌 독립 프로젝트입니다. 공식 API를 사용하지 않습니다. 이용자는 자신의 계정 약관과 허용된 작업 범위를 확인해야 합니다. [보안 안내](SECURITY.md)와 [라이선스](LICENSE)를 먼저 읽으세요.
+
+초기 공개판은 상호 인증을 사용하므로 이전 서버를 기존 클라이언트로 종료한 뒤 새 버전을 시작합니다. 키 파일에는 현재 Windows 사용자 전용 ACL을 설정합니다. 같은 사용자 프로세스 간 격리는 제공하지 않습니다. 기본 유휴 만료는 3600초이며 start에 --idle-seconds 600 같은 값을 지정할 수 있습니다. 인증된 요청은 유휴 시간을 초기화합니다. 사용 중인 요청이 끝나면 종료 여부를 확인합니다.
+
+guarded=true에서 표준 입력은 UTF-8 한 줄을 받습니다. WSL에서는 `sh ./wsl-client.sh submit --stdin < request.txt`를 사용합니다. 기밀은 전송하지 마세요. 비공개 키, 티켓, 사용자 작업 내용과 실행 로그를 저장소나 이슈에 올리지 않습니다.
+
+GitHub Actions 예시는 ci/checks.yml.example에 있습니다. workflow 권한으로 .github/workflows/checks.yml에 등록하면 Windows 및 Linux 테스트와 Gitleaks 검사가 실행됩니다. 현재 예시는 자동 실행되지 않습니다.

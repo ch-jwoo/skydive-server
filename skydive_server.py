@@ -1,0 +1,493 @@
+"""Windows session broker. Python 3.10+, standard library only."""
+import argparse
+import base64
+import ctypes
+from contextlib import contextmanager
+import time
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import socketserver
+import subprocess
+import sys
+
+ADDRESS = ('127.0.0.1', 47826)
+SHA256 = '3dc872ace7e9eaa71798fb88b631ae658bb73e66e996f807b3610a531729f5c1'
+CHECK = 'Return exactly SKY-SERVER-7391. Do not open or change anything.'
+
+
+def current_sid():
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    api = ctypes.WinDLL('advapi32', use_last_error=True)
+    token, size = w.HANDLE(), w.DWORD()
+    if not api.OpenProcessToken(w.HANDLE(-1), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        api.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        buf = ctypes.create_string_buffer(size.value)
+        if not api.GetTokenInformation(token, 1, buf, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = w.LPWSTR()
+        if not api.ConvertSidToStringSidW(ctypes.c_void_p.from_buffer(buf), ctypes.byref(sid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sid.value
+        finally:
+            kernel.LocalFree(sid)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def write_key(path, key):
+    # A protected DACL at CREATE_NEW time avoids any inherited access window.
+    import msvcrt
+    from ctypes import wintypes as w
+    class Attributes(ctypes.Structure):
+        _fields_ = [('size', w.DWORD), ('descriptor', w.LPVOID), ('inherit', w.BOOL)]
+    api = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    sd = w.LPVOID()
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f'D:P(A;;FA;;;{current_sid()})', 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = Attributes(ctypes.sizeof(Attributes), sd, False)
+        kernel.CreateFileW.restype = w.HANDLE
+        handle = kernel.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(attrs), 1, 128, None)
+        if handle == w.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        with os.fdopen(msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_WRONLY), 'wb') as f:
+            f.write(key)
+    finally:
+        kernel.LocalFree(sd)
+
+
+@contextmanager
+def verified(exe, digest):
+    # Hold a read-only share through launch, denying replacement and writes.
+    import msvcrt
+    from ctypes import wintypes as w
+    if exe.resolve(strict=True) != exe.absolute():
+        raise ValueError('Unexpected executable link')
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateFileW.restype = w.HANDLE
+    handle = kernel.CreateFileW(str(exe), 0x80000000, 1, None, 3, 128, None)
+    if handle == w.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDONLY), 'rb') as f:
+        if hashlib.sha256(f.read()).hexdigest() != digest:
+            raise ValueError('Unexpected executable digest')
+        yield
+
+
+def cli(*args):
+    exe = Path.home()/'.local/bin/skydive.exe'
+    with verified(exe, SHA256):
+        proc = subprocess.run([str(exe), *args], cwd=exe.parent, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict) or proc.returncode and data.get('state') == 'result':
+        raise ValueError('Invalid CLI output')
+    return data
+
+
+def adapter(digest, action, ticket, text=''):
+    if not re.fullmatch('[a-f0-9]{64}', digest) or (action != 'prepare' and not re.fullmatch('ZK[0-9]{6}', ticket)):
+        raise ValueError('Invalid adapter or ticket')
+    exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(digest+'.exe')
+    with verified(exe, digest):
+        proc = subprocess.run([str(exe), action, ticket], cwd=exe.parent, input=text.encode(),
+                              capture_output=True, timeout=35, creationflags=subprocess.CREATE_NO_WINDOW)
+    return proc.stdout.decode('ascii').strip()
+
+
+class Dispatch:
+    def __init__(self, digest, invoke=cli, ui=adapter):
+        self.digest, self.invoke, self.ui = digest, invoke, ui
+
+    def __call__(self, action, *args):
+        if action != 'run':
+            return self.invoke(action, *args)
+        try:
+            ticket, encoded = self.ui(self.digest, 'prepare', '-', args[0]).split(' ', 1)
+            text = base64.b64decode(encoded, validate=True).decode('utf-8')
+            if not re.fullmatch('ZK[0-9]{6}', ticket) or not text.startswith(args[0] + ' '):
+                raise ValueError('Unexpected preparation')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return dict(state='not_sent', reason='prepare_failed')
+        try:
+            stage = self.ui(self.digest, 'submit', ticket, text)
+            if stage != 'posted':
+                if stage in ('not_ready', 'not_empty', 'no_focus', 'not_sent_cleared',
+                             'not_sent_preserved', 'unavailable', 'mismatch'):
+                    return dict(state='not_sent', id=ticket, reason=stage)
+                return dict(state='unconfirmed', id=ticket, reason=stage)
+            result = self.invoke('wait', ticket)
+            if result.get('id') != ticket:
+                return dict(state='unconfirmed', id=ticket)
+            return result
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return dict(state='unconfirmed', id=ticket, reason='dispatch_error')
+
+    def finish(self, ticket):
+        try:
+            if self.invoke('status').get('draft') is True:
+                return self.ui(self.digest, 'finish', ticket)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 'preserved'
+        return 'empty'
+
+
+def ready(status):
+    return (status.get('ready') is True and status.get('result_store') is True
+            and status.get('draft') is False)
+
+
+class Session:
+    def __init__(self, tasks, invoke=cli, *, dynamic=False):
+        self.dynamic = dynamic
+        self.tasks = dict(tasks)
+        self.invoke = invoke
+        self.pending = None
+        self.ids = set()
+        self.stopping = False
+
+    def handle(self, command):
+        if command == 'stop':
+            self.stopping = True
+            return dict(state='stopping')
+        if command == 'list':
+            return dict(state='jobs', names=sorted(self.tasks), dynamic=self.dynamic)
+        if command == 'status':
+            admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
+            return dict(self.invoke('status'), blocked=self.pending is not None, elevated=admin,
+                        dynamic=self.dynamic, guarded=isinstance(self.invoke, Dispatch))
+        if command.startswith('result '):
+            ticket = command[7:]
+            if ticket not in self.ids:
+                return dict(state='unknown_ticket')
+            result = self.invoke('result', ticket)
+            if result.get('id') != ticket:
+                return dict(state='unconfirmed')
+        elif command.startswith(('run ', 'submit ')):
+            if command.startswith('submit '):
+                if not self.dynamic:
+                    return dict(state='dynamic_disabled')
+                task = command[7:]
+                if not valid_task(task):
+                    return dict(state='invalid_task')
+            else:
+                task = self.tasks.get(command[4:])
+                if task is None:
+                    return dict(state='denied')
+            if self.pending is not None:
+                return dict(state='blocked', id=self.pending)
+            status = self.invoke('status')
+            if not ready(status):
+                return dict(state='not_ready', status=status)
+            # Latch before dispatch. Never submit another task on ambiguous delivery.
+            self.pending = ''
+            result = self.invoke('run', task)
+            if result.get('state') == 'not_sent':
+                self.pending = None
+                return result
+            ticket = result.get('id')
+            if not isinstance(ticket, str) or not re.fullmatch('[A-Za-z0-9_-]{1,64}', ticket):
+                return dict(state='unconfirmed')
+            self.pending = ticket
+            self.ids.add(ticket)
+        else:
+            return dict(state='denied')
+        if result.get('state') == 'result' and result.get('request_matched') is True:
+            if self.pending == ticket:
+                if isinstance(self.invoke, Dispatch):
+                    result['draft_cleanup'] = self.invoke.finish(ticket)
+                self.pending = None
+            return result
+        return dict(state='unconfirmed', id=ticket, reason=result.get('reason', result.get('state')))
+
+
+def sign(key, payload):
+    return hmac.digest(key, payload, 'sha256').hex().encode()
+
+
+def line(stream, limit):
+    data = stream.readline(limit + 1)
+    if len(data) > limit or not data.endswith(b'\n'):
+        raise ValueError('Invalid message')
+    return data[:-1]
+
+
+class Handler(socketserver.StreamRequestHandler):
+    timeout = 4
+
+    def handle(self):
+        try:
+            nonce = secrets.token_hex(32).encode()
+            self.wfile.write(nonce + b' ' + sign(self.server.key, b'S'+nonce) + b'\n')
+            tag, command = line(self.rfile, 4096).split(b' ', 1)
+            if not hmac.compare_digest(tag, sign(self.server.key, b'Q'+nonce+command)):
+                return
+            self.server.last_activity = time.monotonic()
+            try:
+                result = self.server.session.handle(command.decode('utf-8'))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                result = dict(state='cli_error', blocked=self.server.session.pending is not None)
+            payload = json.dumps(result).encode()
+            tag = sign(self.server.key, b'R'+nonce+command+b'\0'+payload)
+            self.wfile.write(tag+b' '+payload+b'\n')
+        except (ValueError, OSError):
+            return
+
+
+class Server(socketserver.TCPServer):
+    request_queue_size = 5
+
+    def __init__(self, session, key, address=ADDRESS):
+        self.last_activity = time.monotonic()
+        self.session, self.key = session, key
+        super().__init__(address, Handler)
+
+
+def request(key, command, address=ADDRESS):
+    command = command.encode('utf-8')
+    with socket.create_connection(address, timeout=4) as sock, sock.makefile('rb') as stream:
+        sock.settimeout(280)
+        nonce, proof = line(stream, 131).split(b' ', 1)
+        if not hmac.compare_digest(proof, sign(key, b'S'+nonce)):
+            raise ValueError('Server not authenticated')
+        if not re.fullmatch(b'[0-9a-f]{64}', nonce):
+            raise ValueError('Invalid challenge')
+        sock.sendall(sign(key, b'Q'+nonce+command)+b' '+command+b'\n')
+        tag, payload = line(stream, 1048576).split(b' ', 1)
+        if not hmac.compare_digest(tag, sign(key, b'R'+nonce+command+b'\0'+payload)):
+            raise ValueError('Invalid response')
+        return json.loads(payload)
+
+
+def valid_task(task):
+    return (bool(task) and not task.startswith('-') and task == task.strip()
+            and task.isprintable() and len(task.encode('utf-16-le')) <= 1600)
+
+
+def register(tasks, name, task):
+    if (not re.fullmatch('[a-z][a-z0-9_-]{0,31}', name) or name in tasks
+            or not valid_task(task)):
+        raise ValueError('Invalid job name or task')
+    tasks[name] = task
+
+
+def serve(path, check, background=False, jobs=(), dynamic=False, digest=None, discard=None, idle=3600):
+    tasks = {'check': CHECK} if check else {}
+    for name, task in jobs:
+        register(tasks, name, task)
+    if not check:
+        if not sys.stdin.isatty():
+            raise ValueError('Interactive registration required')
+        while name := input('Job name (Enter to start): '):
+            register(tasks, name, input('Approved task: '))
+    key = secrets.token_bytes(32)
+    invoke = Dispatch(digest) if digest else cli
+    with Server(Session(tasks, invoke, dynamic=dynamic), key) as server:
+        if discard:
+            adapter(digest, 'clear', discard)
+        write_key(path, key)
+        try:
+            if not background:
+                print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
+            server.timeout = 0.5
+            while not server.session.stopping and time.monotonic()-server.last_activity < idle:
+                server.handle_request()
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def sdk_available():
+    sdk = Path(os.environ['ProgramFiles(x86)'])/'Microsoft SDKs/Windows/v10.0A/bin/NETFX 4.8 Tools/x64'
+    return (sdk/'TlbImp.exe').is_file()
+
+
+# Bind build inputs to this release. Compile the verified snapshot, not the checkout.
+INPUTS = {
+    'Client.cs': '68a6cdd9fa5c295e142410baffddf365508153f6b7066ec6d44bd0e4f6c61a88',
+    'Dispatch.cs': '624cd321ef330387522205d3dd4f9941807396031efa4e71bb1f719c4c51999d',
+    'Native.cs': 'f2637a64ffd4af406ddaabf7b01d9eb2c3ab5b59add3e846891c2da32799fd6b',
+    'TaskStore.cs': '48b9fbba49191b4ffde96ba4245db4b82fa8bc3e0f429f9144aab9f5e86d163e',
+    'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
+    'build.py': 'c0388e799ab3f99a597b4c865334e59918e1ee37ff2d9e97d75c12fb7e6468b0',
+}
+
+
+def snapshot(src, dst):
+    for name, expected in INPUTS.items():
+        data = (src/name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError('Changed adapter source')
+        (dst/name).write_bytes(data)
+
+
+def build_adapter(src):
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        snapshot(src, Path(folder))
+        return subprocess.check_output([sys.executable, '-I', str(Path(folder)/'build.py')], timeout=60)
+
+
+def elevate(jobs, dynamic=False, discard=None, idle=3600):
+    # Bind the elevated process to exactly the reviewed bytes at launch.
+    source = Path(__file__).resolve()
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    loader = (
+        "import hashlib,os,pathlib,sys;"
+        "p=pathlib.Path(sys.argv[1]);"
+        "b=p.read_bytes();"
+        "hashlib.sha256(b).hexdigest()==sys.argv[2] or sys.exit(3);"
+        "os.path.samefile(os.environ['LOCALAPPDATA'],sys.argv[3]) or sys.exit(4);"
+        "sys.argv=[str(p),'background',*sys.argv[4:]];"
+        "exec(compile(b,str(p),'exec'),{'__name__':'__main__','__file__':str(p)})"
+    )
+    exe = Path(sys._base_executable).resolve()
+    options = [item for name, task in jobs for item in ('--job', name, task)]
+    options.extend(['--idle-seconds', str(idle)])
+    build = source.parent/'windows/build.py'
+    if build.is_file() and sdk_available():
+        output = build_adapter(build.parent)
+        digest_ui = output.decode('ascii').strip().splitlines()[-1]
+        if not re.fullmatch('[a-f0-9]{64}', digest_ui):
+            raise ValueError('Adapter build failed')
+        options.extend(['--adapter', digest_ui])
+        if discard:
+            options.extend(['--discard', discard])
+    elif discard:
+        raise SystemExit('Adapter unavailable. Existing draft preserved.')
+    if dynamic:
+        options.append('--dynamic')
+    params = subprocess.list2cmdline(['-I', '-S', '-c', loader, str(source), digest,
+                                     os.environ['LOCALAPPDATA'], *options])
+    shell = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteW
+    shell.argtypes = [ctypes.c_void_p] + [ctypes.c_wchar_p]*4 + [ctypes.c_int]
+    shell.restype = ctypes.c_ssize_t
+    if shell(None, 'runas', str(exe), params, str(exe.parent), 0) <= 32:
+        raise SystemExit('Windows approval declined or launch failed. No retry.')
+
+
+def start(path, jobs=(), dynamic=False, discard=None, idle=3600):
+    if path.exists():
+        if jobs or discard:
+            raise SystemExit('Session already exists. Jobs unchanged. Stop it first.')
+        return 'already_running'
+    approved = {'check': CHECK}
+    for name, task in jobs:
+        register(approved, name, task)
+    if dynamic:
+        print('Dynamic access allows local session key holders to request desktop actions.', file=sys.stderr)
+    elevate(jobs, dynamic, discard, idle)
+    for _ in range(150):
+        if path.is_file() and path.stat().st_size == 32:
+            return 'started'
+        time.sleep(0.1)
+    raise SystemExit('Startup unconfirmed. Check status before retrying.')
+
+
+def read_task(stream):
+    task = stream.read(4097).decode('utf-8').removesuffix('\n').removesuffix('\r')
+    if not valid_task(task):
+        raise ValueError('Invalid stdin task')
+    return task
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['start', 'stop', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result'])
+    parser.add_argument('name', nargs='?')
+    parser.add_argument('--stdin', action='store_true')
+    parser.add_argument('--idle-seconds', type=int, default=3600)
+    parser.add_argument('--adapter', help=argparse.SUPPRESS)
+    parser.add_argument('--discard', help='Clear only an explicitly identified unsent ticket at startup')
+    parser.add_argument('--dynamic', action='store_true',
+                        help='Accept new Skydive tasks from local session key holders')
+    parser.add_argument('--check-only', action='store_true')
+    parser.add_argument('--job', nargs=2, action='append', default=[], metavar=('NAME','TASK'))
+    args = parser.parse_args()
+    if not 60 <= args.idle_seconds <= 86400:
+        parser.error('Idle timeout must be between 60 and 86400 seconds')
+    if args.stdin:
+        if args.action != 'submit' or args.name is not None:
+            parser.error('Use submit --stdin without a positional task')
+        args.name = read_task(sys.stdin.buffer)
+    if args.adapter and args.action != 'background':
+        parser.error('Internal adapter option')
+    if args.discard and (args.action not in ('start', 'background') or not re.fullmatch('ZK[0-9]{6}', args.discard)):
+        parser.error('Invalid recovery ticket')
+    if args.dynamic and args.action not in ('start', 'background'):
+        parser.error('--dynamic requires start')
+    if args.job and args.action not in ('start', 'background'):
+        parser.error('Register jobs at startup only')
+    if os.name != 'nt':
+        parser.error('Run via Windows Python, including from WSL')
+    path = Path(os.environ['LOCALAPPDATA'])/'skydive-server.session'
+    if args.action == 'background':
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise SystemExit('Administrator approval required')
+        serve(path, True, background=True, jobs=args.job, dynamic=args.dynamic,
+              digest=args.adapter, discard=args.discard, idle=args.idle_seconds)
+        return
+    if args.action == 'serve':
+        if args.name:
+            parser.error('Unexpected argument')
+        serve(path, args.check_only, idle=args.idle_seconds)
+        return
+    if args.check_only or bool(args.name) != (args.action in ('run', 'submit', 'result')):
+        parser.error('Expected run NAME, submit TASK, result ID, status or list')
+    if args.action == 'submit' and not valid_task(args.name):
+        parser.error('Expected one trimmed printable task of 1 to 800 UTF-16 units')
+    startup = None
+    if args.action == 'start':
+        startup = start(path, args.job, args.dynamic, args.discard, args.idle_seconds)
+        args.action = 'status'
+    if args.action == 'stop' and not path.exists():
+        print(json.dumps(dict(state='already_stopped')))
+        return
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError('Missing session key')
+    if args.action == 'submit':
+        capabilities = request(key, 'list')
+        if args.stdin and request(key, 'status').get('guarded') is not True:
+            raise SystemExit('Standard input requires the guarded adapter')
+        if capabilities.get('dynamic') is not True:
+            print(json.dumps(dict(state='dynamic_disabled', hint='Restart with start --dynamic')))
+            return 2
+    response = request(key, ' '.join(filter(None, [args.action, args.name])))
+    if startup:
+        response['server'] = startup
+        if args.dynamic and response.get('dynamic') is not True:
+            response['hint'] = 'Existing server unchanged. Restart with start --dynamic.'
+            print(json.dumps(response))
+            return 2
+    if args.action == 'stop' and response.get('state') == 'stopping':
+        for _ in range(50):
+            if not path.exists():
+                print(json.dumps(dict(state='stopped')))
+                return
+            time.sleep(0.1)
+        raise SystemExit('Stop unconfirmed')
+    print(json.dumps(response, ensure_ascii=True))
+    if args.action in ('run', 'submit', 'result'):
+        return 0 if response.get('state') == 'result' else 2
+    return 0 if response.get('state') == 'jobs' or 'ready' in response else 2
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, EOFError, subprocess.SubprocessError) as error:
+        sys.exit(f'{type(error).__name__}: check session and CLI. Never repeat uncertain work.')

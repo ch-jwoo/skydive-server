@@ -1,0 +1,180 @@
+import concurrent.futures
+import secrets
+import threading
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import skydive_server as s
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.status = dict(ready=True, result_store=True, draft=False)
+        self.answer = dict(state='result', id='T1', request_matched=True, text='ok')
+        self.session = s.Session({'test': 'hello'}, self.fake)
+
+    def fake(self, *args):
+        self.calls.append(args)
+        if args == ('status',):
+            return self.status
+        time.sleep(0.02)
+        return self.answer
+
+    def test_dynamic(self):
+        task = '한글 "창" & $PATH ; ' + '가'*300
+        self.assertEqual(self.session.handle('submit '+task)['state'], 'dynamic_disabled')
+        self.session.dynamic = True
+        for bad in ('', 'a\nb', '--help', '😀'*401, ' task', 'task '):
+            self.assertEqual(self.session.handle('submit '+bad)['state'], 'invalid_task')
+        self.assertFalse(self.calls)
+        self.assertTrue(self.session.handle('status')['dynamic'])
+        self.assertTrue(self.session.handle('list')['dynamic'])
+        self.answer['request_matched'] = False
+        self.assertEqual(self.session.handle('submit '+task)['state'], 'unconfirmed')
+        self.assertEqual(self.session.handle('submit other')['state'], 'blocked')
+        self.assertEqual(self.calls[-1], ('run', task))
+
+    def test_guarded(self):
+        from unittest.mock import Mock
+        for stage in ('posted', 'not_sent_cleared', 'not_sent_preserved', 'error'):
+            ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', stage])
+            self.answer['id'] = 'ZK123456'
+            invoke = Mock(side_effect=lambda action, *args: {
+                'status': self.status, 'wait': self.answer,
+                'prepare': dict(state='prepared', id='T1', request='exact')
+            }[action])
+            session = s.Session({}, s.Dispatch('digest', invoke, ui), dynamic=True)
+            result = session.handle('submit hello')
+            self.assertEqual(ui.call_count, 2)
+            ui.assert_called_with('digest', 'submit', 'ZK123456', 'hello exact')
+            if stage == 'posted':
+                self.assertEqual(result['state'], 'result')
+                self.assertEqual(result['draft_cleanup'], 'empty')
+            elif stage == 'error':
+                self.assertEqual(session.handle('submit more')['state'], 'blocked')
+            else:
+                self.assertEqual(result['state'], 'not_sent')
+                self.assertIsNone(session.pending)
+
+    def test_stdin(self):
+        import io
+        self.assertEqual(s.read_task(io.BytesIO("제목\r\n".encode())), "제목")
+        for text in (b"", b"a\nb", b"x"*801, b"--help", b"\xff"):
+            with self.assertRaises(ValueError):
+                s.read_task(io.BytesIO(text))
+
+    def test_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            s.snapshot(Path(__file__).parent/'windows', folder)
+            (folder/'Client.cs').write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                s.snapshot(folder, folder)
+
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows key and executable protection')
+    def test_windows_files(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'session'
+            s.write_key(path, b'x'*32)
+            with self.assertRaises(OSError):
+                s.write_key(path, b'y'*32)
+            with s.verified(path, s.hashlib.sha256(b'x'*32).hexdigest()):
+                with self.assertRaises(OSError):
+                    path.write_bytes(b'replaced')
+            with self.assertRaises(ValueError):
+                with s.verified(path, '0'*64):
+                    self.fail()
+
+    def test_gate(self):
+        for cmd in ('run test; cmd', 'run --help', 'result T1', 'powershell', 'run other'):
+            self.assertIn(self.session.handle(cmd)['state'], ('denied', 'unknown_ticket'))
+        self.assertFalse(self.calls)
+        self.status['draft'] = True
+        self.assertEqual(self.session.handle('run test')['state'], 'not_ready')
+        self.assertEqual(self.calls, [('status',)])
+        for task in ('-flag', 'hello\nx', '😀'*401, ' bad'):
+            with self.assertRaises(ValueError):
+                s.register({}, 'safe', task)
+
+    def test_latch(self):
+        self.answer['request_matched'] = False
+        self.assertEqual(self.session.handle('run test')['state'], 'unconfirmed')
+        self.assertEqual(self.session.handle('run test')['state'], 'blocked')
+        self.answer['request_matched'] = True
+        self.session.handle('result T1')
+        self.assertIsNone(self.session.pending)
+        self.assertEqual(self.calls.count(('run', 'hello')), 1)
+
+    def test_clients_do_not_elevate(self):
+        with patch.object(s, 'elevate') as launch:
+            for command in ('status', 'list', 'run unknown', 'run test', 'result T1', 'stop'):
+                self.session.handle(command)
+            launch.assert_not_called()
+        script = Path(__file__).with_name('wsl-client.sh').read_text().lower()
+        self.assertNotIn('pwsh', script)
+        self.assertNotIn('powershell', script)
+        self.assertNotIn('runas', script)
+
+    def test_start(self):
+        with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch:
+            path = Path(tmp)/'key'
+            with self.assertRaises(ValueError):
+                s.start(path, [('check', 'other')])
+            launch.assert_not_called()
+            launch.side_effect = lambda jobs, dynamic, discard, idle: path.write_bytes(secrets.token_bytes(32))
+            self.assertEqual(s.start(path), 'started')
+            self.assertEqual(s.start(path), 'already_running')
+            with self.assertRaises(SystemExit):
+                s.start(path, [('new', 'hello')])
+            launch.assert_called_once()
+            path.unlink()
+            launch.side_effect = SystemExit('declined')
+            with self.assertRaises(SystemExit):
+                s.start(path)
+            self.assertFalse(path.exists())
+
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows launch arguments')
+    def test_windows_args(self):
+        with patch.object(s, 'sdk_available', return_value=False), patch.object(s.ctypes, 'WinDLL') as lib:
+            launch = lib.return_value.ShellExecuteW
+            launch.return_value = 33
+            s.elevate([('title', '제목 "hello world"')])
+            _, verb, exe, params, cwd, show = launch.call_args.args
+            self.assertEqual((verb, show), ('runas', 0))
+            self.assertEqual(Path(exe).parent, Path(cwd))
+            self.assertIn('--job title', params)
+            self.assertIn('-I -S -c', params)
+            launch.return_value = 5
+            with self.assertRaises(SystemExit):
+                s.elevate([])
+
+    def test_transport(self):
+        key = secrets.token_bytes(32)
+        with s.Server(self.session, key, ('127.0.0.1', 0)) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                addr = server.server_address
+                with self.assertRaises((ValueError, OSError)):
+                    s.request(b'wrong', 'run test', addr)
+                self.assertFalse(self.calls)
+                with concurrent.futures.ThreadPoolExecutor(3) as workers:
+                    jobs = [workers.submit(s.request, key, 'run test', addr) for _ in range(3)]
+                    self.assertEqual([j.result()['text'] for j in jobs], ['ok']*3)
+                self.assertEqual(self.calls, [('status',), ('run', 'hello')]*3)
+                self.session.dynamic = True
+                task = '한글' * 400
+                self.assertEqual(s.request(key, 'submit '+task, addr)['text'], 'ok')
+                self.assertEqual(self.calls[-1], ('run', task))
+                self.assertEqual(s.request(key, 'stop', addr)['state'], 'stopping')
+                self.assertTrue(self.session.stopping)
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+if __name__ == '__main__':
+    unittest.main()

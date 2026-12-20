@@ -1,0 +1,17 @@
+__pycache__/
+*.local.json
+.env
+.env.*
+*.session
+*.log
+*.bin
+*.exe
+*.dll
+*.sqlite*
+*.key
+*.pem
+*.pfx
+*.bundle
+.venv/
+build/
+dist/

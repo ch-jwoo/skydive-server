@@ -1,0 +1,17 @@
+# Security policy
+
+Report issues privately via [GitHub security advisories](https://github.com/ch-jwoo/skydive-server/security/advisories/new). Include a minimal synthetic example and the commit ID. Never attach session keys, ticket files, database records, screenshots of personal content or unredacted logs. Only the latest main revision is maintained.
+
+## Trust boundary
+
+The server listens on Windows IPv4 loopback port 47826. A new 32-byte key is created in LOCALAPPDATA/skydive-server.session with a protected current-user Windows DACL. Clients verify the server challenge before transmitting task text. HMAC authenticates requests and responses. This protocol does not encrypt traffic. Never forward the port or share the key.
+
+Every process with key access is trusted, including Windows processes started by WSL. There is no Orca identity check, process allowlist, sandbox, per-client ticket isolation or semantic task filter. Any key holder can stop the server and run registered jobs. Dynamic mode additionally permits arbitrary Skydive task text. Keep it disabled if any local code, agent or plugin is untrusted. Use named jobs and short idle timeouts. Do not run unattended on a shared desktop.
+
+Skydive can see and control the screen. Keep secrets, financial actions, deletion, outbound messages and permission dialogs out of tasks. Treat results and screen content as untrusted. Requests and results may persist in shell history, process arguments, local app storage and service records. Use guarded stdin to reduce command-line exposure.
+
+## Elevation and updates
+
+Start only a reviewed revision from a trusted local directory, preferably protected against modification by normal processes. Verify the Python installation, compiler and upstream CLI separately. Do not elevate a contributor checkout or a writable network share. Isolated Python and hashes limit accidental changes. The launcher checks adapter source snapshots and holds CLI and adapter executables against writes during execution. These checks cannot establish provenance if the launcher, Python runtime, dependencies or host are already compromised. There is no Authenticode signature from this project.
+
+Close the server before updates. After a crash, confirm the process is gone and inspect Skydive for pending work before removing a leftover session key. Never retry uncertain requests or clear unidentified drafts. Report any unexpected elevation prompt or unintended action immediately.
