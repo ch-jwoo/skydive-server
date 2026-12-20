@@ -112,7 +112,7 @@ class Dispatch:
         self.digest, self.invoke, self.ui = digest, invoke, ui
 
     def __call__(self, action, *args):
-        if action != 'run':
+        if action not in ('run', 'probe'):
             return self.invoke(action, *args)
         try:
             ticket, encoded = self.ui(self.digest, 'prepare', '-', args[0]).split(' ', 1)
@@ -122,10 +122,11 @@ class Dispatch:
         except (OSError, ValueError, subprocess.SubprocessError):
             return dict(state='not_sent', reason='prepare_failed')
         try:
-            stage = self.ui(self.digest, 'submit', ticket, text)
+            stage = self.ui(self.digest, 'probe' if action == 'probe' else 'submit', ticket, text)
             if stage != 'posted':
                 if stage in ('not_ready', 'not_empty', 'no_focus', 'not_sent_cleared',
-                             'not_sent_preserved', 'unavailable', 'mismatch'):
+                             'not_sent_preserved', 'unavailable', 'mismatch', 'draft_changed',
+                             'not_sent_restored', 'not_sent_restore_pending'):
                     return dict(state='not_sent', id=ticket, reason=stage)
                 return dict(state='unconfirmed', id=ticket, reason=stage)
             result = self.invoke('wait', ticket)
@@ -135,18 +136,20 @@ class Dispatch:
         except (OSError, ValueError, subprocess.SubprocessError):
             return dict(state='unconfirmed', id=ticket, reason='dispatch_error')
 
-    def finish(self, ticket):
+    def finish(self, ticket, action='finish'):
         try:
-            if self.invoke('status').get('draft') is True:
-                return self.ui(self.digest, 'finish', ticket)
+            return self.ui(self.digest, action, ticket)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return 'preserved'
-        return 'empty'
+            return 'restore_pending'
 
 
-def ready(status):
-    return (status.get('ready') is True and status.get('result_store') is True
-            and status.get('draft') is False)
+def ready(status, guarded=False):
+    if status.get('result_store') is not True:
+        return False
+    if status.get('draft') is False:
+        return status.get('ready') is True
+    return (guarded and status.get('draft') is True and status.get('state') == 'idle'
+            and status.get('ui_access') is True)
 
 
 class Session:
@@ -154,6 +157,9 @@ class Session:
         self.dynamic = dynamic
         self.tasks = dict(tasks)
         self.invoke = invoke
+        self.guarded = isinstance(invoke, Dispatch)
+        if self.guarded and self.tasks.get('check') == CHECK:
+            self.tasks.setdefault('check-draft', CHECK)
         self.pending = None
         self.ids = set()
         self.stopping = False
@@ -166,8 +172,17 @@ class Session:
             return dict(state='jobs', names=sorted(self.tasks), dynamic=self.dynamic)
         if command == 'status':
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
-            return dict(self.invoke('status'), blocked=self.pending is not None, elevated=admin,
-                        dynamic=self.dynamic, guarded=isinstance(self.invoke, Dispatch))
+            status = self.invoke('status')
+            return dict(status, blocked=self.pending is not None, elevated=admin,
+                        can_submit=self.pending is None and ready(status, self.guarded),
+                        dynamic=self.dynamic, guarded=self.guarded)
+        if command.startswith('restore '):
+            ticket = command[8:]
+            if not self.guarded or not re.fullmatch('ZK[0-9]{6}', ticket):
+                return dict(state='denied')
+            if self.pending is not None:
+                return dict(state='blocked', id=self.pending)
+            return dict(state=self.invoke.finish(ticket, 'restore'), id=ticket)
         if command.startswith('result '):
             ticket = command[7:]
             if ticket not in self.ids:
@@ -189,11 +204,12 @@ class Session:
             if self.pending is not None:
                 return dict(state='blocked', id=self.pending)
             status = self.invoke('status')
-            if not ready(status):
+            if not ready(status, self.guarded):
                 return dict(state='not_ready', status=status)
             # Latch before dispatch. Never submit another task on ambiguous delivery.
             self.pending = ''
-            result = self.invoke('run', task)
+            probe = self.guarded and command == 'run check-draft' and task == CHECK
+            result = self.invoke('probe' if probe else 'run', task)
             if result.get('state') == 'not_sent':
                 self.pending = None
                 return result
@@ -204,7 +220,7 @@ class Session:
             self.ids.add(ticket)
         else:
             return dict(state='denied')
-        if result.get('state') == 'result' and result.get('request_matched') is True:
+        if result.get('state') in ('result', 'failed') and result.get('request_matched') is True:
             if self.pending == ticket:
                 if isinstance(self.invoke, Dispatch):
                     result['draft_cleanup'] = self.invoke.finish(ticket)
@@ -315,12 +331,13 @@ def sdk_available():
 
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
-    'Client.cs': '68a6cdd9fa5c295e142410baffddf365508153f6b7066ec6d44bd0e4f6c61a88',
-    'Dispatch.cs': '624cd321ef330387522205d3dd4f9941807396031efa4e71bb1f719c4c51999d',
+    'Client.cs': 'f3d1b4cf871ce07c87857b90b09792f8e82eb9c4a064115b7d855c729620bcee',
+    'Dispatch.cs': '2a859874038336af3a1c0bfa44863ff10c13959d13705917dd898f364c20a25d',
+    'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
     'Native.cs': 'f2637a64ffd4af406ddaabf7b01d9eb2c3ab5b59add3e846891c2da32799fd6b',
     'TaskStore.cs': '48b9fbba49191b4ffde96ba4245db4b82fa8bc3e0f429f9144aab9f5e86d163e',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
-    'build.py': 'c0388e799ab3f99a597b4c865334e59918e1ee37ff2d9e97d75c12fb7e6468b0',
+    'build.py': 'b402bc0bdc2c0b4647a1ee1d4f8bb796683fc2d5b6773cba570e11bc5189d913',
 }
 
 
@@ -404,7 +421,7 @@ def read_task(stream):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['start', 'stop', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result'])
+    parser.add_argument('action', choices=['start', 'stop', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result', 'restore'])
     parser.add_argument('name', nargs='?')
     parser.add_argument('--stdin', action='store_true')
     parser.add_argument('--idle-seconds', type=int, default=3600)
@@ -443,8 +460,8 @@ def main():
             parser.error('Unexpected argument')
         serve(path, args.check_only, idle=args.idle_seconds)
         return
-    if args.check_only or bool(args.name) != (args.action in ('run', 'submit', 'result')):
-        parser.error('Expected run NAME, submit TASK, result ID, status or list')
+    if args.check_only or bool(args.name) != (args.action in ('run', 'submit', 'result', 'restore')):
+        parser.error('Expected run NAME, submit TASK, result ID, restore ID, status or list')
     if args.action == 'submit' and not valid_task(args.name):
         parser.error('Expected one trimmed printable task of 1 to 800 UTF-16 units')
     startup = None
@@ -479,6 +496,8 @@ def main():
             time.sleep(0.1)
         raise SystemExit('Stop unconfirmed')
     print(json.dumps(response, ensure_ascii=True))
+    if args.action == 'restore':
+        return 0 if response.get('state') == 'restored' else 2
     if args.action in ('run', 'submit', 'result'):
         return 0 if response.get('state') == 'result' else 2
     return 0 if response.get('state') == 'jobs' or 'ready' in response else 2

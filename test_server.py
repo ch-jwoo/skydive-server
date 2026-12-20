@@ -40,7 +40,7 @@ class Tests(unittest.TestCase):
     def test_guarded(self):
         from unittest.mock import Mock
         for stage in ('posted', 'not_sent_cleared', 'not_sent_preserved', 'error'):
-            ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', stage])
+            ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', stage, 'empty'])
             self.answer['id'] = 'ZK123456'
             invoke = Mock(side_effect=lambda action, *args: {
                 'status': self.status, 'wait': self.answer,
@@ -48,8 +48,8 @@ class Tests(unittest.TestCase):
             }[action])
             session = s.Session({}, s.Dispatch('digest', invoke, ui), dynamic=True)
             result = session.handle('submit hello')
-            self.assertEqual(ui.call_count, 2)
-            ui.assert_called_with('digest', 'submit', 'ZK123456', 'hello exact')
+            self.assertEqual(ui.call_count, 3 if stage == 'posted' else 2)
+            ui.assert_any_call('digest', 'submit', 'ZK123456', 'hello exact')
             if stage == 'posted':
                 self.assertEqual(result['state'], 'result')
                 self.assertEqual(result['draft_cleanup'], 'empty')
@@ -58,6 +58,36 @@ class Tests(unittest.TestCase):
             else:
                 self.assertEqual(result['state'], 'not_sent')
                 self.assertIsNone(session.pending)
+
+    def test_draft(self):
+        from unittest.mock import Mock
+        status = dict(state='idle', draft=True, ready=False, ui_access=True, result_store=True)
+        self.assertFalse(s.ready(status))
+        for change in (dict(state='working'), dict(result_store=False), dict(ui_access=False)):
+            self.assertFalse(s.ready(dict(status, **change), True))
+        for outcome in ('restored', 'restore_pending'):
+            ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', 'posted', outcome])
+            invoke = Mock(side_effect=lambda action, *args: status if action=='status'
+                          else dict(self.answer, id='ZK123456'))
+            session = s.Session({}, s.Dispatch('digest', invoke, ui), dynamic=True)
+            self.assertTrue(session.handle('status')['can_submit'])
+            result = session.handle('submit hello')
+            self.assertEqual(result['draft_cleanup'], outcome)
+            ui.assert_called_with('digest', 'finish', 'ZK123456')
+            self.assertIsNone(session.pending)
+            self.assertEqual(session.handle('restore invalid')['state'], 'denied')
+
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows user protection')
+    def test_encrypted_draft(self):
+        base = Path(__file__).resolve().parent
+        csc = Path(s.os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        with TemporaryDirectory() as tmp:
+            s.subprocess.run([csc, '/nologo', '/codepage:65001', '/platform:x64',
+                              '/r:System.Security.dll', '/r:System.Web.Extensions.dll',
+                              '/out:fixture.exe', base/'DraftTests.cs',
+                              *(base/'windows'/name for name in ('Ticket.cs','TaskStore.cs','Draft.cs'))],
+                             cwd=tmp, check=True)
+            s.subprocess.run([Path(tmp)/'fixture.exe'], cwd=tmp, check=True)
 
     def test_stdin(self):
         import io

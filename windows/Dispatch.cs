@@ -30,19 +30,44 @@ internal static class Dispatch {
             t=Ticket.Load(id);
             var row=t.Match(db.Read(t));
             var client=new Client(pid);
+            var draft=new Draft(t,Ticket.Root);
+            string marker="Skydive draft test "+t.Tag;
+            if(action=="restore") {
+                if(!draft.Exists) return "no_backup";
+                if(row!=null) {
+                    string answer;
+                    var state=t.Decode(row,out answer);
+                    if(state=="pending") return "restore_pending";
+                }
+                return client.Restore(draft,t.RequestHash);
+            }
             if(action=="clear") {
                 if(row!=null) return "already_submitted";
                 return client.ClearOwned(t.RequestHash)?"cleared":"preserved";
             }
             if(action=="finish") {
                 string answer;
-                if(row==null || t.Decode(row,out answer)!="result") return "preserved";
+                if(row==null) return "preserved";
+                var state=t.Decode(row,out answer);
+                if(state!="result" && state!="failed") return "preserved";
+                if(draft.Exists) {
+                    bool probe=draft.Load()==marker;
+                    string restored=client.Restore(draft,t.RequestHash);
+                    if(probe && restored=="restored")
+                        return client.ClearOwned(Ticket.Hash(marker))?"test_restored_and_cleared":"test_restored";
+                    return restored;
+                }
+                if(!client.Read().HasDraft) return "empty";
                 return client.ClearOwned(t.RequestHash)?"cleared":"preserved";
             }
-            if(action!="submit" || row!=null) return "denied";
+            if((action!="submit" && action!="probe") || row!=null) return "denied";
             var text=Console.In.ReadToEnd();
             if(!Owned(t,text)) return "mismatch";
-            return client.EnterOnce(text);
+            if(action=="probe" && !client.SeedIfEmpty(marker)) return "not_ready";
+            string stage=client.EnterOnce(text,draft);
+            if(stage!="posted" && draft.Exists)
+                return client.Restore(draft,t.RequestHash)=="restored"?"not_sent_restored":"not_sent_restore_pending";
+            return stage;
         }
     }
     [MTAThread]

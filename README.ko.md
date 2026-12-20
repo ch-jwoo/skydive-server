@@ -20,7 +20,7 @@ $python = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
 
 WSL에서는 명시적 Windows 연동으로 `sh ./wsl-client.sh list`와 `sh ./wsl-client.sh status`를 사용합니다. wslpath, PATH의 uv.exe와 Windows uv APM Python이 필요합니다. Linux 서버와 macOS는 지원하지 않습니다.
 
-ready와 result_store가 true이고 draft와 blocked가 false일 때만 제출합니다. 사용자 허가 후 한 번만 `sh ./wsl-client.sh run check`를 실행하면 계정 사용량이 발생할 수 있습니다. state=result, request_matched=true, text=SKY-SERVER-7391을 모두 확인합니다. Windows에서도 같은 인수를 씁니다. access_denied이면 자동 제출을 중단합니다. 일반 권한 서버도 동일한 Windows 접근 제한을 받습니다. 권한이 필요한 경우 사용자가 직접 검토하고 승인한 신뢰 가능한 Windows 로컬 복사본과 인터프리터만 사용합니다. 에이전트가 수정 가능한 체크아웃을 관리자 권한으로 실행하지 마세요.
+can_submit이 true일 때만 제출합니다. 사용자 허가 후 한 번만 `sh ./wsl-client.sh run check`를 실행하면 계정 사용량이 발생할 수 있습니다. state=result, request_matched=true, text=SKY-SERVER-7391을 모두 확인합니다. Windows에서도 같은 인수를 씁니다. access_denied이면 자동 제출을 중단합니다. 일반 권한 서버도 동일한 Windows 접근 제한을 받습니다. 권한이 필요한 경우 사용자가 직접 검토하고 승인한 신뢰 가능한 Windows 로컬 복사본과 인터프리터만 사용합니다. 에이전트가 수정 가능한 체크아웃을 관리자 권한으로 실행하지 마세요.
 
 ## 공유와 종료
 
@@ -39,7 +39,7 @@ Windows 127.0.0.1:47826에서 한 번에 한 요청만 처리합니다. Windows 
 - WSL에서 `sh ./wsl-client.sh start`
 - Windows PowerShell에서 `& (Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe') -I ./skydive_server.py start`
 
-기본 등록은 check 한 개입니다. 실제 제출은 하지 않습니다. 읽기 작업을 추가하려면 시작 명령에 `--job title "Read the current window title only"`처럼 이름과 요청을 붙입니다. 여러 번 지정할 수 있습니다. 명령줄과 셸 기록에 남으므로 기밀을 넣지 마세요. 같은 사용자 프로필에서 키를 읽을 수 있는 모든 프로그램이 등록된 작업을 호출하거나 서버를 중지할 수 있습니다.
+기본 등록은 check이며 보호 모드에는 check-draft도 있습니다. 실제 제출은 하지 않습니다. 읽기 작업을 추가하려면 시작 명령에 `--job title "Read the current window title only"`처럼 이름과 요청을 붙입니다. 여러 번 지정할 수 있습니다. 명령줄과 셸 기록에 남으므로 기밀을 넣지 마세요. 같은 사용자 프로필에서 키를 읽을 수 있는 모든 프로그램이 등록된 작업을 호출하거나 서버를 중지할 수 있습니다.
 
 승인 후 동일 계정의 Python에서 시작 시점의 서버 코드 해시를 재검사하고 백그라운드로 실행합니다. 이 검사는 시작 전 수정된 소스나 인터프리터의 신뢰를 보장하지 않습니다. 신뢰할 수 있는 Windows Python과 검토한 배포본을 사용하세요. 기존 세션이 있으면 새로 상승시키지 않고 상태를 반환합니다. 새 작업을 등록하려면 먼저 종료합니다. `elevated=true`와 `ready=true`를 각각 확인하세요. 승인 거절이나 시간 초과 후 자동 재시도하지 않습니다.
 
@@ -56,7 +56,7 @@ sh ./wsl-client.sh status
 sh ./wsl-client.sh submit 'Return exactly SKY-EXAMPLE. Do not open or change anything.'
 ```
 
-dynamic=true와 ready=true를 확인합니다. submit은 이름을 등록하지 않고 한 줄 요청을 기존 Skydive CLI에 한 인자로 전달합니다. 앞뒤 공백이나 선행 하이픈 없이 최대 800 UTF-16 단위까지 허용합니다. 작업마다 셸을 실행하거나 권한을 요청하지 않습니다. 성공 여부는 state=result, request_matched=true와 실제 결과로 확인합니다. 불확실하면 같은 ID로 result를 조회하고 다시 제출하지 않습니다.
+dynamic=true와 can_submit=true를 확인합니다. submit은 이름을 등록하지 않고 한 줄 요청을 기존 Skydive CLI에 한 인자로 전달합니다. 앞뒤 공백이나 선행 하이픈 없이 최대 800 UTF-16 단위까지 허용합니다. 작업마다 셸을 실행하거나 권한을 요청하지 않습니다. 성공 여부는 state=result, request_matched=true와 실제 결과로 확인합니다. 불확실하면 같은 ID로 result를 조회하고 다시 제출하지 않습니다.
 
 동적 모드에서는 세션 키를 읽을 수 있는 같은 계정의 프로그램도 임의의 Skydive 작업을 요청할 수 있습니다. Orca 전용 인증은 없습니다. 서버는 내용을 심사하지 않습니다. 민감한 창을 숨기고 신뢰하는 로컬 환경에서만 사용하며 작업이 끝나면 stop으로 종료하세요. 요청은 명령줄과 앱 기록에 남을 수 있습니다.
 
@@ -78,3 +78,11 @@ OpenAI 또는 Wangnov가 지원하거나 인증한 제품이 아닌 독립 프�
 guarded=true에서 표준 입력은 UTF-8 한 줄을 받습니다. WSL에서는 `sh ./wsl-client.sh submit --stdin < request.txt`를 사용합니다. 기밀은 전송하지 마세요. 비공개 키, 티켓, 사용자 작업 내용과 실행 로그를 저장소나 이슈에 올리지 않습니다.
 
 [GitHub Actions](.github/workflows/checks.yml)는 푸시와 풀 리퀘스트마다 Windows 및 Linux 테스트와 Gitleaks 이력 검사를 실행합니다.
+
+## 초안이 있는 경우
+
+status의 can_submit을 확인합니다. guarded=true이면 기존 CLI가 초안 때문에 ready=false를 반환하더라도 유휴 상태에서 변경 없는 텍스트를 보관하고 새 요청만 전송할 수 있습니다. 원문은 티켓별로 Windows DPAPI로 암호화해 로컬에 보관합니다. 복원 후 원문과 일치할 때만 백업을 삭제합니다. 서식, 선택 범위와 첨부 파일은 보장하지 않습니다. 제출 중에는 입력창 편집을 피하세요.
+
+작업 중 다른 문장이 생기면 덮어쓰지 않습니다. restore_pending이나 비정상 종료 후에는 원래 티켓의 전송 상태를 확인하고 미결 작업을 해소한 뒤 빈 입력창에서 restore ID로 복원합니다. 이 명령은 전송하지 않습니다. 보호 모드가 없으면 기존처럼 초안을 유지하고 작업을 거부합니다.
+
+run check-draft는 무해한 응답 테스트 한 건을 실행합니다. 빈 창이면 테스트 초안을 넣고 복원 확인 후 그 문장만 정리합니다. 기존 초안이 있으면 해당 원문을 복원합니다. draft_cleanup에서 restored 또는 test_restored_and_cleared를 확인합니다.

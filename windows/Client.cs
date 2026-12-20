@@ -135,16 +135,64 @@ internal sealed class Client {
         Thread.Sleep(200);
         return Read().Ready;
     }
-    internal string EnterOnce(string text) {
+    bool Same(Snapshot a,Snapshot b,string text) {
+        return Editable(a) && Editable(b) && a.Root==b.Root &&
+            api.CompareElements(a.Field,b.Field)!=0 && b.Value.CurrentValue==text;
+    }
+    internal string Restore(Draft draft,string requestHash) {
+        if(!draft.Exists) return "no_backup";
+        var original=draft.Load();
         var s=Read();
-        if(!s.Ready) return "not_ready";
+        for(int i=0;i<40 && s.State!="idle";i++) {
+            Thread.Sleep(200);
+            s=Read();
+        }
+        if(s.State!="idle") return "restore_pending";
         s=Expand();
-        if(!Editable(s) || !s.Ready || s.Value.CurrentValue!="") return "not_empty";
+        if(!Editable(s)) return "restore_pending";
+        string current=s.Value.CurrentValue;
+        if(current!=original && current!="" && Ticket.Hash(current)!=requestHash) return "restore_pending";
+        if(current=="" && s.HasDraft) return "restore_pending";
+        Thread.Sleep(250);
+        var t=Read();
+        if(!Same(s,t,current) || (current=="" && t.HasDraft)) return "restore_pending";
+        if(current!=original) t.Value.SetValue(original);
+        Thread.Sleep(250);
+        var after=Read();
+        return Same(t,after,original) ? draft.Confirm(after.Value.CurrentValue) : "restore_pending";
+    }
+    internal bool SeedIfEmpty(string marker) {
+        var s=Expand();
+        if(!Editable(s)) return false;
+        if(s.HasDraft) return true;
+        Thread.Sleep(250);
+        var t=Read();
+        if(!t.Ready || !Same(s,t,"")) return false;
+        t.Value.SetValue(marker);
+        Thread.Sleep(300);
+        return Same(t,Read(),marker);
+    }
+    internal string EnterOnce(string text,Draft draft) {
+        var s=Read();
+        if(s.State!="idle") return "not_ready";
+        bool hadDraft=s.HasDraft;
+        s=Expand();
+        if(!Editable(s)) return "not_empty";
+        string original=s.Value.CurrentValue;
+        if(original==null || (original=="" && (hadDraft || s.HasDraft))) return "not_empty";
+        if(original!="") {
+            // Never include draft contents in the submitted text.
+            Thread.Sleep(800);
+            var stable=Read();
+            if(!Same(s,stable,original)) return "draft_changed";
+            draft.Save(original);
+        }
         s.Field.SetFocus();
         Thread.Sleep(240);
-        s=Read();
-        if(!Editable(s) || !s.Ready || !Focused(s) || s.Value.CurrentValue!="") return "no_focus";
-        s.Value.SetValue(text);
+        var focused=Read();
+        if(!Same(s,focused,original) || !Focused(focused) ||
+           (original=="" && !focused.Ready)) return "no_focus";
+        focused.Value.SetValue(text);
         // Submit returns false only before a successful key-down. Wait for a
         // stable editor and released modifiers, never post a second key-down.
         for(int i=0;i<16;i++) {

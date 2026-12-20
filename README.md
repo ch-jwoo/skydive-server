@@ -25,9 +25,9 @@ python -I skydive_server.py list
 python -I skydive_server.py status
 ```
 
-Approve the Windows UAC prompt yourself. Only start requests elevation. It starts a background process with a single check job. It does not submit a task. For foreground use without elevation, use `serve --check-only` and stop with Ctrl+C. If access is denied, leave security settings intact. An existing session keeps its mode until stopped.
+Approve the Windows UAC prompt yourself. Only start requests elevation. It starts a background process with check jobs. It does not submit a task. For foreground use without elevation, use `serve --check-only` and stop with Ctrl+C. If access is denied, leave security settings intact. An existing session keeps its mode until stopped.
 
-Hide sensitive windows. Only when ready and result_store are true and draft and blocked are false, optionally run the following once. It can consume account allowance.
+Hide sensitive windows. Only when can_submit is true, optionally run the following once. It can consume account allowance.
 
 ```powershell
 python -I skydive_server.py run check
@@ -38,7 +38,7 @@ Expected result: state=result, request_matched=true and text=SKY-SERVER-7391. Ve
 
 ## Choose a session policy
 
-- Default: only the check job. Add reviewed, repeatable jobs at startup with `--job title "Read the current window title"`. Use `run title` later. Jobs are shared.
+- Default: check and, in guarded mode, check-draft. Add reviewed, repeatable jobs at startup with `--job title "Read the current window title"`. Use `run title` later. Jobs are shared.
 - Dynamic: explicitly opt in with `start --dynamic --idle-seconds 600`. Each authenticated client can use `submit "Read the active window title"`. No per-request consent dialog is provided. Use only on a fully trusted host.
 - With guarded=true, use `sh ./wsl-client.sh submit --stdin < request.txt` to keep the task out of client and adapter arguments. Input is one trimmed printable UTF-8 line, up to 800 UTF-16 units, with no leading hyphen. Avoid secrets even with stdin.
 - Default idle expiry is one hour. Authenticated requests renew it. The allowed range is 60–86400 seconds. Stop explicitly after use.
@@ -52,3 +52,11 @@ Run `python -B test_server.py` for mock and loopback tests. Windows also tests l
 Project code is MIT licensed. Native.cs, Ticket.cs, TaskStore.cs and the adapted Client.cs derive from [Wangnov/skydive-cli v0.3.0](https://github.com/Wangnov/skydive-cli/tree/e05e76bd8ad1e4aeedc973cbb2748b1545a4ad5f/windows). Retain [the upstream MIT notice](windows/LICENSE.Wangnov) when redistributing. This repository contains no Skydive application or CLI binaries.
 
 [GitHub Actions](.github/workflows/checks.yml) tests Windows and Linux and scans Git history with a pinned Gitleaks release on pushes and pull requests.
+
+## Working with an existing draft
+
+Use `can_submit` from status. In guarded mode an idle composer containing a stable text draft can accept a task even if the underlying CLI reports ready=false. The adapter checks the editor again before changing it. It saves text to a per-ticket Windows DPAPI file, verifies the copy, replaces the text with the new request and submits only that request. After a matched result it waits for idle and verifies the restored text before deleting the encrypted copy. Formatting, selection and attachments are outside the text-only guarantee. Avoid typing into the composer during dispatch.
+
+If another draft appears, the server preserves the newer text. For `restore_pending` or interrupted execution, inspect the task first. After resolving any outstanding submission, use `restore ID` on an idle, empty composer. This does not submit anything. Retain the ID. If guarded mode is unavailable, a draft still blocks submission.
+
+An explicit `run check-draft` submits one harmless check. With an empty composer it temporarily seeds a test draft, verifies restoration and clears only its marker. With a real draft it restores that draft. Check draft_cleanup for restored or test_restored_and_cleared.
