@@ -43,7 +43,7 @@ Expected result: state=result, request_matched=true and text=SKY-SERVER-7391. Ve
 - With guarded=true, use `sh ./wsl-client.sh submit --stdin < request.txt` to keep the task out of client and adapter arguments. Input is one trimmed printable UTF-8 line, up to 800 UTF-16 units, with no leading hyphen. Avoid secrets even with stdin.
 - Default idle expiry is one hour. Finishing a job or restore resets it. Read-only checks do not. The allowed range is 60–86400 seconds. Stop explicitly after use.
 
-Guarded mode uses CLI-compatible ticket creation, checked UI submission and CLI wait/result. It preserves unrelated drafts. To recover an identified unsent draft after shutdown, supply `--discard ID` at startup. This checks the task store and full draft hash. Without the SDK the server uses upstream run and cannot perform guarded cleanup. Stop pre-release servers with their matching clients before upgrading.
+Guarded mode uses CLI-compatible ticket creation, checked UI submission and CLI result polling. It preserves unrelated drafts. To recover an identified unsent draft after shutdown, supply `--discard ID` at startup. This checks the task store and full draft hash. Without the SDK the server uses upstream run and cannot perform guarded cleanup. Stop pre-release servers with their matching clients before upgrading.
 
 ## Development
 
@@ -71,9 +71,19 @@ Up to 16 jobs can wait for up to 15 minutes. Disconnected waiters are skipped.
 Each completed job returns its result, request_id and queue_wait_ms to its caller.
 
 Report completion immediately. For a delayed result the server checks only the same ticket
-for about three minutes from submission, subject to CLI latency. Report uncertainty to the
+until about three minutes pass without observed progress, subject to CLI latency. Report uncertainty to the
 caller with the ticket if available. Use `result ID` to resolve it. Never resubmit.
 If the desktop task shows no progress for three minutes, verify it and stop it in the app.
 Idle expiry and `stop` cannot cancel desktop work or guarantee usage has ended.
 Stop the server only when no one needs it, running is false and queued is zero.
 Stopping rejects waiting jobs.
+
+Guarded submissions use read-only local history metadata for the matched task.
+Only a new high in the aggregate revision count of reasoning, command and
+command-result events renews the three-minute timer. The server does not
+return or log event contents. progress_updates counts observed increases.
+Other jobs, polling and a static working indicator do not renew the timer.
+Without the SDK or readable events, silence is measured from the last observed
+increase or the submission attempt. Even a long silent command can return
+unconfirmed with idle_timeout=true. This neither cancels desktop work nor
+changes queue expiry or --idle-seconds.

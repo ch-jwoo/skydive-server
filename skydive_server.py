@@ -136,12 +136,21 @@ class Dispatch:
                              'not_sent_restored', 'not_sent_restore_pending'):
                     return dict(state='not_sent', id=ticket, reason=stage)
                 return dict(state='unconfirmed', id=ticket, reason=stage)
-            result = self.invoke('wait', ticket)
+            result = self.invoke('result', ticket)
             if result.get('id') != ticket:
                 return dict(state='unconfirmed', id=ticket)
             return result
         except (OSError, ValueError, subprocess.SubprocessError):
             return dict(state='unconfirmed', id=ticket, reason='dispatch_error')
+
+    def progress(self, ticket):
+        try:
+            value = self.ui(self.digest, 'progress', ticket)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if re.fullmatch(r'[1-9][0-9]{0,18} [0-9]{1,19}', value):
+            return tuple(map(int, value.split()))
+        return None
 
     def finish(self, ticket, action='finish'):
         try:
@@ -277,6 +286,29 @@ class Handler(socketserver.StreamRequestHandler):
             return
 
 
+class ProgressClock:
+    """Only strictly increasing evidence for one matched task renews the wait."""
+    def __init__(self, started):
+        self.last = started
+        self.task = None
+        self.high = 0
+        self.updates = 0
+
+    def observe(self, sample, now):
+        if sample is None:
+            return
+        task, amount = sample
+        if self.task is None:
+            self.task = task
+        if task == self.task and amount > self.high:
+            self.high = amount
+            self.last = now
+            self.updates += 1
+
+    def remaining(self):
+        return max(0, self.last + RESULT_SECONDS - time.monotonic())
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     """Authenticate independently. A single FIFO turn owns the desktop and tickets."""
     request_queue_size = 32
@@ -380,17 +412,28 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 return self.refuse(sock, arrived)
             result = self.session.handle(command, wait_ready=wait_ready, before_send=before_send)
             # The CLI wait may finish before Skydive. Poll only this exact ticket.
-            deadline = started + RESULT_SECONDS
+            clock = ProgressClock(started)
             while (result.get('state') == 'unconfirmed' and result.get('id')
                    and result.get('reason') in ('pending', 'timeout', 'unconfirmed', 'unverified')
-                   and not self.session.stopping and time.monotonic()<deadline):
+                   and not self.session.stopping):
+                if self.session.guarded:
+                    sample = self.session.invoke.progress(result['id'])
+                    clock.observe(sample, time.monotonic())
+                remaining = clock.remaining()
+                if not remaining:
+                    result['idle_timeout'] = True
+                    break
                 with self.changed:
                     self.changed.wait_for(lambda: self.session.stopping,
-                                          timeout=min(POLL_SECONDS, max(0, deadline-time.monotonic())))
-                if self.session.stopping or time.monotonic() >= deadline:
+                                          timeout=min(POLL_SECONDS, remaining))
+                if self.session.stopping:
                     break
+                if not self.session.guarded and not clock.remaining():
+                    # Unguarded CLI has no task progress probe.
+                    continue
                 result = self.session.handle('result '+result['id'])
-            return dict(result, request_id=token, queue_wait_ms=int((started-arrived)*1000))
+            return dict(result, request_id=token, queue_wait_ms=int((started-arrived)*1000),
+                        progress_updates=clock.updates)
         finally:
             with self.changed:
                 if is_job or command.startswith('restore '):
@@ -421,7 +464,9 @@ def request(key, command, address=ADDRESS):
         if not re.fullmatch(b'[0-9a-f]{64}', nonce):
             raise ValueError('Invalid challenge')
         sock.sendall(sign(key, b'Q'+nonce+command)+b' '+command+b'\n')
-        sock.settimeout(QUEUE_SECONDS + RESULT_SECONDS + 300)
+        # A progressing job can outlive any fixed client timeout. The server
+        # enforces admission and inactivity timeouts independently.
+        sock.settimeout(None if command.startswith((b'run ', b'submit ')) else 300)
         tag, payload = line(stream, 1048576).split(b' ', 1)
         if not hmac.compare_digest(tag, sign(key, b'R'+nonce+command+b'\0'+payload)):
             raise ValueError('Invalid response')
@@ -473,10 +518,10 @@ def sdk_available():
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
     'Client.cs': 'f3d1b4cf871ce07c87857b90b09792f8e82eb9c4a064115b7d855c729620bcee',
-    'Dispatch.cs': '2a859874038336af3a1c0bfa44863ff10c13959d13705917dd898f364c20a25d',
+    'Dispatch.cs': '89c649d6c5ba489cb2b3020d19c8c72b8388d2782d9cc6df182125e3a8228bb9',
     'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
     'Native.cs': 'f2637a64ffd4af406ddaabf7b01d9eb2c3ab5b59add3e846891c2da32799fd6b',
-    'TaskStore.cs': '48b9fbba49191b4ffde96ba4245db4b82fa8bc3e0f429f9144aab9f5e86d163e',
+    'TaskStore.cs': '320c104ce9b01c5de3b7aa2d5783a7b20bb0985099f5ff1f09abe1db672ff22f',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
     'build.py': 'b402bc0bdc2c0b4647a1ee1d4f8bb796683fc2d5b6773cba570e11bc5189d913',
 }

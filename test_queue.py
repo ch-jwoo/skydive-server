@@ -102,6 +102,34 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.calls, [('run', 'uncertain')])
         self.assertEqual(self.call('result late')['text'], 'late')
 
+    def test_progress_clock(self):
+        clock = s.ProgressClock(0)
+        for t, n in [(100, 1), (250, 2), (400, 3)]:
+            clock.observe((78, n), t)
+        for sample in (None, (79, 100), (78, 3), (78, 1), (78, 3)):
+            clock.observe(sample, 510)
+        with patch.object(s.time, 'monotonic', return_value=579):
+            self.assertEqual(clock.remaining(), 1)
+        with patch.object(s.time, 'monotonic', return_value=580):
+            self.assertEqual(clock.remaining(), 0)
+        self.assertEqual(clock.updates, 3)
+
+    def test_guarded_idle(self):
+        def ui(digest, action, ticket, *args):
+            return dict(prepare='ZK123456 aGVsbG8gZXhhY3Q=', submit='posted',
+                        progress='78 3')[action]
+        def invoke(action, *args):
+            if action == 'status':
+                return self.desktop(action)
+            return dict(id=args[0], state='pending')
+        self.session.invoke = s.Dispatch('digest', invoke, ui)
+        self.session.guarded = True
+        with patch.object(s, 'RESULT_SECONDS', 0.12), patch.object(s, 'POLL_SECONDS', 0.02):
+            reply = self.call('submit hello')
+        self.assertTrue(reply['idle_timeout'])
+        self.assertEqual(reply['progress_updates'], 1)
+        self.assertEqual(self.session.pending, 'ZK123456')
+
     def test_observers_do_not_prevent_idle_shutdown(self):
         self.server.last_activity -= 400
         for cmd in ('status','queue','list'):

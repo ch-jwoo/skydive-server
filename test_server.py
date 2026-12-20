@@ -43,7 +43,7 @@ class Tests(unittest.TestCase):
             ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', stage, 'empty'])
             self.answer['id'] = 'ZK123456'
             invoke = Mock(side_effect=lambda action, *args: {
-                'status': self.status, 'wait': self.answer,
+                'status': self.status, 'result': self.answer,
                 'prepare': dict(state='prepared', id='T1', request='exact')
             }[action])
             session = s.Session({}, s.Dispatch('digest', invoke, ui), dynamic=True)

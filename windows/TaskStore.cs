@@ -56,6 +56,19 @@ internal sealed class TaskStore : IDisposable {
                 throw new IOException("未识别的任务字段。");
         } catch { Dispose(); throw; }
     }
+    // Return only an aggregate for the matched task. Never load history text or blobs.
+    internal long Progress(long taskId) {
+        const string sql = "SELECT COALESCE(SUM(max(1,h.revision)),0) FROM history_items h " +
+            "WHERE h.kind IN ('reasoning','command','command_result') AND EXISTS " +
+            "(SELECT 1 FROM json_each(CAST(h.record AS TEXT),'$.task_ids') j " +
+            "WHERE j.type='integer' AND j.value=?1)";
+        var stmt=Prepare(sql);
+        try {
+            Check(sqlite3_bind_int64(stmt,1,taskId));
+            if(sqlite3_step(stmt)!=100) throw new IOException("Progress unavailable");
+            return sqlite3_column_int64(stmt,0);
+        } finally { sqlite3_finalize(stmt); }
+    }
     internal long HighWater() { return Scalar("SELECT IFNULL(MAX(id),0) FROM tasks"); }
     static void Check(int rc) { if(rc!=0) throw new IOException("只读任务库操作失败，SQLite "+rc); }
     IntPtr Prepare(string sql) {

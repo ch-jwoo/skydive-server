@@ -21,6 +21,14 @@ internal static class Dispatch {
             }
         }
         var t=Ticket.Load(id);
+        if(action=="progress") {
+            using(var store=new TaskStore(TaskStore.Locate())) {
+                var match=t.Match(store.Read(t));
+                if(match==null) return "missing";
+                return match.id.ToString(System.Globalization.CultureInfo.InvariantCulture)+" "+
+                    store.Progress(match.id).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
         if(action=="verify") return Owned(t,Console.In.ReadToEnd())?"match":"mismatch";
         Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
         int pid=Native.ClientPid();
