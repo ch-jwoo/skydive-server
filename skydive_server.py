@@ -13,9 +13,16 @@ import re
 import secrets
 import socket
 import socketserver
+import select
+import threading
+from collections import deque
 import subprocess
 import sys
 
+MAX_WAITING = 16
+QUEUE_SECONDS = 900
+RESULT_SECONDS = 180
+POLL_SECONDS = 3
 ADDRESS = ('127.0.0.1', 47826)
 SHA256 = '3dc872ace7e9eaa71798fb88b631ae658bb73e66e996f807b3610a531729f5c1'
 CHECK = 'Return exactly SKY-SERVER-7391. Do not open or change anything.'
@@ -164,7 +171,7 @@ class Session:
         self.ids = set()
         self.stopping = False
 
-    def handle(self, command):
+    def handle(self, command, *, wait_ready=None, before_send=None):
         if command == 'stop':
             self.stopping = True
             return dict(state='stopping')
@@ -204,8 +211,17 @@ class Session:
             if self.pending is not None:
                 return dict(state='blocked', id=self.pending)
             status = self.invoke('status')
-            if not ready(status, self.guarded):
-                return dict(state='not_ready', status=status)
+            while not ready(status, self.guarded):
+                if wait_ready is None or status.get('state') not in ('active', 'working'):
+                    return dict(state='not_ready', status=status)
+                refusal = wait_ready()
+                if refusal:
+                    return refusal
+                status = self.invoke('status')
+            if before_send:
+                refusal = before_send()
+                if refusal:
+                    return refusal
             # Latch before dispatch. Never submit another task on ambiguous delivery.
             self.pending = ''
             probe = self.guarded and command == 'run check-draft' and task == CHECK
@@ -250,9 +266,8 @@ class Handler(socketserver.StreamRequestHandler):
             tag, command = line(self.rfile, 4096).split(b' ', 1)
             if not hmac.compare_digest(tag, sign(self.server.key, b'Q'+nonce+command)):
                 return
-            self.server.last_activity = time.monotonic()
             try:
-                result = self.server.session.handle(command.decode('utf-8'))
+                result = self.server.dispatch(command.decode('utf-8'), self.connection)
             except (OSError, ValueError, subprocess.SubprocessError):
                 result = dict(state='cli_error', blocked=self.server.session.pending is not None)
             payload = json.dumps(result).encode()
@@ -262,25 +277,151 @@ class Handler(socketserver.StreamRequestHandler):
             return
 
 
-class Server(socketserver.TCPServer):
-    request_queue_size = 5
+class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """Authenticate independently. A single FIFO turn owns the desktop and tickets."""
+    request_queue_size = 32
+    daemon_threads = False
 
     def __init__(self, session, key, address=ADDRESS):
         self.last_activity = time.monotonic()
         self.session, self.key = session, key
+        self.changed = threading.Condition()
+        self.waiting = deque()
+        self.active = None
+        self.running_job = False
+        self.admission = threading.BoundedSemaphore(MAX_WAITING + 8)
         super().__init__(address, Handler)
+
+    def process_request(self, sock, address):
+        if not self.admission.acquire(blocking=False):
+            self.shutdown_request(sock)
+            return
+        try:
+            super().process_request(sock, address)
+        except BaseException:
+            self.admission.release()
+            raise
+
+    def process_request_thread(self, sock, address):
+        try:
+            super().process_request_thread(sock, address)
+        finally:
+            self.admission.release()
+
+    def expired(self, idle):
+        with self.changed:
+            if not self.active and not self.waiting and time.monotonic()-self.last_activity >= idle:
+                self.session.stopping = True
+            return self.session.stopping and not self.active
+
+    def queue_info(self):
+        return dict(running=self.running_job, queued=len(self.waiting), capacity=MAX_WAITING,
+                    accepting=not self.session.stopping and len(self.waiting)<MAX_WAITING
+                    and (self.running_job or self.session.pending is None))
+
+    def dispatch(self, command, sock):
+        is_job = command.startswith(('run ', 'submit '))
+        with self.changed:
+            if command == 'stop':
+                self.session.stopping = True
+                self.changed.notify_all()
+                return dict(state='stopping', running=self.running_job)
+            if command == 'queue':
+                return dict(state='queue', **self.queue_info())
+            if command == 'list':
+                return self.session.handle(command)
+            if self.session.stopping:
+                return dict(state='stopping', submitted=False)
+            if command == 'status' and (self.active or self.waiting):
+                return dict(state='busy', can_submit=False, dynamic=self.session.dynamic,
+                            guarded=self.session.guarded, **self.queue_info())
+            if not is_job and (self.active or self.waiting):
+                return dict(state='busy', **self.queue_info())
+            if is_job and len(self.waiting) >= MAX_WAITING:
+                return dict(state='queue_full', submitted=False)
+            token = secrets.token_hex(12)
+            arrived = time.monotonic()
+            self.waiting.append(token)
+            try:
+                while self.active or self.waiting[0] != token:
+                    refusal = self.refuse(sock, arrived)
+                    if refusal:
+                        return refusal
+                    self.changed.wait(0.5)
+                refusal = self.refuse(sock, arrived)
+                if refusal:
+                    return refusal
+                self.active = token
+                self.running_job = is_job
+            finally:
+                self.waiting.remove(token)
+                self.changed.notify_all()
+        try:
+            if not is_job:
+                result = self.session.handle(command)
+                if command == 'status':
+                    with self.changed:
+                        result.update(self.queue_info(), running=False,
+                                      accepting=self.session.pending is None and
+                                      not self.session.stopping and len(self.waiting)<MAX_WAITING)
+                return result
+            if self.session.pending is not None:
+                return dict(state='blocked', submitted=False, request_id=token)
+            def wait_ready():
+                with self.changed:
+                    if time.monotonic() - started >= RESULT_SECONDS:
+                        return dict(state='desktop_busy', submitted=False)
+                    self.changed.wait(min(POLL_SECONDS, 1))
+                    return self.refuse(sock, arrived)
+            started = time.monotonic()
+            def before_send():
+                nonlocal started
+                started = time.monotonic()
+                return self.refuse(sock, arrived)
+            result = self.session.handle(command, wait_ready=wait_ready, before_send=before_send)
+            # The CLI wait may finish before Skydive. Poll only this exact ticket.
+            deadline = started + RESULT_SECONDS
+            while (result.get('state') == 'unconfirmed' and result.get('id')
+                   and result.get('reason') in ('pending', 'timeout', 'unconfirmed', 'unverified')
+                   and not self.session.stopping and time.monotonic()<deadline):
+                with self.changed:
+                    self.changed.wait_for(lambda: self.session.stopping,
+                                          timeout=min(POLL_SECONDS, max(0, deadline-time.monotonic())))
+                if self.session.stopping or time.monotonic() >= deadline:
+                    break
+                result = self.session.handle('result '+result['id'])
+            return dict(result, request_id=token, queue_wait_ms=int((started-arrived)*1000))
+        finally:
+            with self.changed:
+                if is_job or command.startswith('restore '):
+                    self.last_activity = time.monotonic()
+                self.active = None
+                self.running_job = False
+                self.changed.notify_all()
+
+    def refuse(self, sock, arrived):
+        if self.session.stopping:
+            return dict(state='stopping', submitted=False)
+        if time.monotonic()-arrived >= QUEUE_SECONDS:
+            return dict(state='queue_timeout', submitted=False)
+        # This protocol accepts one request per connection. EOF cancels an
+        # unstarted job, never one already sent to the desktop.
+        if select.select([sock], [], [], 0)[0]:
+            return dict(state='disconnected', submitted=False)
+        return None
 
 
 def request(key, command, address=ADDRESS):
     command = command.encode('utf-8')
     with socket.create_connection(address, timeout=4) as sock, sock.makefile('rb') as stream:
-        sock.settimeout(280)
+        sock.settimeout(8)
         nonce, proof = line(stream, 131).split(b' ', 1)
         if not hmac.compare_digest(proof, sign(key, b'S'+nonce)):
             raise ValueError('Server not authenticated')
         if not re.fullmatch(b'[0-9a-f]{64}', nonce):
             raise ValueError('Invalid challenge')
         sock.sendall(sign(key, b'Q'+nonce+command)+b' '+command+b'\n')
+        sock.settimeout(QUEUE_SECONDS + RESULT_SECONDS + 300)
         tag, payload = line(stream, 1048576).split(b' ', 1)
         if not hmac.compare_digest(tag, sign(key, b'R'+nonce+command+b'\0'+payload)):
             raise ValueError('Invalid response')
@@ -318,7 +459,7 @@ def serve(path, check, background=False, jobs=(), dynamic=False, digest=None, di
             if not background:
                 print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
             server.timeout = 0.5
-            while not server.session.stopping and time.monotonic()-server.last_activity < idle:
+            while not server.expired(idle):
                 server.handle_request()
         finally:
             path.unlink(missing_ok=True)
@@ -421,7 +562,7 @@ def read_task(stream):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['start', 'stop', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result', 'restore'])
+    parser.add_argument('action', choices=['start', 'stop', 'queue', 'background', 'serve', 'status', 'list', 'run', 'submit', 'result', 'restore'])
     parser.add_argument('name', nargs='?')
     parser.add_argument('--stdin', action='store_true')
     parser.add_argument('--idle-seconds', type=int, default=3600)
@@ -489,6 +630,9 @@ def main():
             print(json.dumps(response))
             return 2
     if args.action == 'stop' and response.get('state') == 'stopping':
+        if response.get('running'):
+            print(json.dumps(response))
+            return 0
         for _ in range(50):
             if not path.exists():
                 print(json.dumps(dict(state='stopped')))
@@ -500,7 +644,8 @@ def main():
         return 0 if response.get('state') == 'restored' else 2
     if args.action in ('run', 'submit', 'result'):
         return 0 if response.get('state') == 'result' else 2
-    return 0 if response.get('state') == 'jobs' or 'ready' in response else 2
+    return 0 if response.get('state') in ('jobs','queue') or 'ready' in response or (
+        args.action == 'status' and response.get('state') == 'busy') else 2
 
 
 if __name__ == '__main__':

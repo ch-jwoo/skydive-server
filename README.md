@@ -41,7 +41,7 @@ Expected result: state=result, request_matched=true and text=SKY-SERVER-7391. Ve
 - Default: check and, in guarded mode, check-draft. Add reviewed, repeatable jobs at startup with `--job title "Read the current window title"`. Use `run title` later. Jobs are shared.
 - Dynamic: explicitly opt in with `start --dynamic --idle-seconds 600`. Each authenticated client can use `submit "Read the active window title"`. No per-request consent dialog is provided. Use only on a fully trusted host.
 - With guarded=true, use `sh ./wsl-client.sh submit --stdin < request.txt` to keep the task out of client and adapter arguments. Input is one trimmed printable UTF-8 line, up to 800 UTF-16 units, with no leading hyphen. Avoid secrets even with stdin.
-- Default idle expiry is one hour. Authenticated requests renew it. The allowed range is 60–86400 seconds. Stop explicitly after use.
+- Default idle expiry is one hour. Finishing a job or restore resets it. Read-only checks do not. The allowed range is 60–86400 seconds. Stop explicitly after use.
 
 Guarded mode uses CLI-compatible ticket creation, checked UI submission and CLI wait/result. It preserves unrelated drafts. To recover an identified unsent draft after shutdown, supply `--discard ID` at startup. This checks the task store and full draft hash. Without the SDK the server uses upstream run and cannot perform guarded cleanup. Stop pre-release servers with their matching clients before upgrading.
 
@@ -60,3 +60,20 @@ Use `can_submit` from status. In guarded mode an idle composer containing a stab
 If another draft appears, the server preserves the newer text. For `restore_pending` or interrupted execution, inspect the task first. After resolving any outstanding submission, use `restore ID` on an idle, empty composer. This does not submit anything. Retain the ID. If guarded mode is unavailable, a draft still blocks submission.
 
 An explicit `run check-draft` submits one harmless check. With an empty composer it temporarily seeds a test draft, verifies restoration and clears only its marker. With a real draft it restores that draft. Check draft_cleanup for restored or test_restored_and_cleared.
+
+## Queue and usage limits
+
+For a short trusted session, start with `start --dynamic --idle-seconds 180`.
+Give each task a stopping condition, e.g. “Read the title once, report it and finish. Do not monitor.”
+Submit once per client and keep the connection open. Authenticated jobs run in FIFO order.
+Use `queue` (WSL: `sh ./wsl-client.sh queue`) to inspect running and queued counts.
+Up to 16 jobs can wait for up to 15 minutes. Disconnected waiters are skipped.
+Each completed job returns its result, request_id and queue_wait_ms to its caller.
+
+Report completion immediately. For a delayed result the server checks only the same ticket
+for about three minutes from submission, subject to CLI latency. Report uncertainty to the
+caller with the ticket if available. Use `result ID` to resolve it. Never resubmit.
+If the desktop task shows no progress for three minutes, verify it and stop it in the app.
+Idle expiry and `stop` cannot cancel desktop work or guarantee usage has ended.
+Stop the server only when no one needs it, running is false and queued is zero.
+Stopping rejects waiting jobs.
