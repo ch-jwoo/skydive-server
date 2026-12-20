@@ -77,4 +77,4 @@ OpenAI 또는 Wangnov가 지원하거나 인증한 제품이 아닌 독립 프�
 
 guarded=true에서 표준 입력은 UTF-8 한 줄을 받습니다. WSL에서는 `sh ./wsl-client.sh submit --stdin < request.txt`를 사용합니다. 기밀은 전송하지 마세요. 비공개 키, 티켓, 사용자 작업 내용과 실행 로그를 저장소나 이슈에 올리지 않습니다.
 
-GitHub Actions 예시는 ci/checks.yml.example에 있습니다. workflow 권한으로 .github/workflows/checks.yml에 등록하면 Windows 및 Linux 테스트와 Gitleaks 검사가 실행됩니다. 현재 예시는 자동 실행되지 않습니다.
+[GitHub Actions](.github/workflows/checks.yml)는 푸시와 풀 리퀘스트마다 Windows 및 Linux 테스트와 Gitleaks 이력 검사를 실행합니다.

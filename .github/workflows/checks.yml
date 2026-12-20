@@ -16,7 +16,10 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -B test_server.py
-  secrets:
+      - name: Build Windows adapter when SDK is available
+        if: runner.os == 'Windows'
+        run: python -B -c "import skydive_server as s; print(s.build_adapter(s.Path('windows')) if s.sdk_available() else 'SDK unavailable')"
+  secret-scan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

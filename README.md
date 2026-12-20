@@ -51,4 +51,4 @@ Run `python -B test_server.py` for mock and loopback tests. Windows also tests l
 
 Project code is MIT licensed. Native.cs, Ticket.cs, TaskStore.cs and the adapted Client.cs derive from [Wangnov/skydive-cli v0.3.0](https://github.com/Wangnov/skydive-cli/tree/e05e76bd8ad1e4aeedc973cbb2748b1545a4ad5f/windows). Retain [the upstream MIT notice](windows/LICENSE.Wangnov) when redistributing. This repository contains no Skydive application or CLI binaries.
 
-The GitHub Actions template is in [ci/checks.yml.example](ci/checks.yml.example). It is inactive until a maintainer with workflow permission places it at .github/workflows/checks.yml. It tests Windows and Linux and scans Git history with a pinned Gitleaks release.
+[GitHub Actions](.github/workflows/checks.yml) tests Windows and Linux and scans Git history with a pinned Gitleaks release on pushes and pull requests.
