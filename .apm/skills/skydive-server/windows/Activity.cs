@@ -67,6 +67,7 @@ internal static class Capture {
             }
         }
         if(meter==null) return epoch==0?"off":"unknown";
+        if(milliseconds==0) return Epoch()==epoch?"on":"unknown";
         int peaks=0;
         var clock=Stopwatch.StartNew();
         do {
@@ -80,7 +81,6 @@ internal static class Capture {
 }
 
 internal static class Activity {
-    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
     internal static string Run(string action,string expected) {
         Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
         int pid=Native.ClientPid();
@@ -99,28 +99,27 @@ internal static class Activity {
             }
         }
         if(action=="meter") return Capture.Sample(pid,1000);
+        // Resolve actual Skydive capture before consulting any window or task state.
+        long epoch=Capture.Epoch();
+        string capture=Capture.Sample(pid,0);
+        if(capture!="on") return capture;
+        if(epoch<=0 || Capture.Epoch()!=epoch) return "unknown";
         if(!Native.HasDesktop() || Native.UIAccess(pid)!=true) return "unknown";
         var s=new Client(pid).Read();
         if(s.Setup || s.Blocked || s.Incomplete || s.Ambiguous || s.OtherEdit ||
            (s.HasEditor && s.Value==null)) return "unknown";
         if(s.HasDraft) return "draft";
-        if(!s.Window && s.Taskbar && Capture.Epoch()==0) return "hidden";
         if(!s.Window || s.State=="unknown") return "unknown";
         string mark;
         using(var store=new TaskStore(TaskStore.Locate())) {
             if(store.Unfinished()) return "busy";
             mark=store.ActivityMark();
         }
-        long epoch=Capture.Epoch();
-        if(epoch<0) return "unknown";
-        string mode;
-        if(epoch>0 && s.StopButton!=null && (s.State=="active" || s.State=="working")) mode="voice";
-        else if(epoch==0 && s.State=="idle" && s.Ready) mode="idle";
-        else return "busy";
-        string token=Ticket.Hash(pid+"|"+s.MainWindow+"|"+epoch+"|"+mode+"|"+mark);
-        if(action=="observe") return mode+" "+token;
-        if(expected!=token || !Native.IsOfficial(pid)) return "changed";
-        if(Capture.Sample(pid,150)!=(mode=="voice"?"quiet":"off")) return "changed";
+        if(s.StopButton==null || (s.State!="active" && s.State!="working")) return "busy";
+        string token=Ticket.Hash(pid+"|"+s.MainWindow+"|"+epoch+"|"+mark);
+        if(action=="observe") return "voice "+token;
+        if(action!="halt" || expected!=token || !Native.IsOfficial(pid)) return "changed";
+        if(Capture.Sample(pid,150)!="quiet") return "changed";
         var fresh=new Client(pid).Read();
         if(fresh.HasDraft || fresh.Ambiguous || fresh.Incomplete || fresh.Blocked ||
            fresh.State!=s.State || fresh.MainWindow!=s.MainWindow || fresh.OtherEdit ||
@@ -128,18 +127,12 @@ internal static class Activity {
         using(var store=new TaskStore(TaskStore.Locate())) {
             if(store.Unfinished() || store.ActivityMark()!=mark) return "changed";
         }
-        if(action=="halt" && mode=="voice" && fresh.StopButton!=null) {
-            var button=fresh.StopButton;
-            if(button.CurrentProcessId!=pid || button.CurrentIsEnabled==0 || button.CurrentIsOffscreen!=0)
-                return "changed";
-            var pattern=button.GetCurrentPattern(10000) as IUIAutomationInvokePattern;
-            if(pattern==null) return "unsupported";
-            pattern.Invoke();
-            return "requested";
-        }
-        var h=s.MainWindow;
-        if(action=="dismiss" && mode=="idle" && h!=IntPtr.Zero && fresh.Ready && Native.Pid(h)==pid && Native.IsOfficial(pid))
-            return PostMessageW(h,0x10,IntPtr.Zero,IntPtr.Zero)?"requested":"failed";
-        return "changed";
+        var button=fresh.StopButton;
+        if(button==null || button.CurrentProcessId!=pid || button.CurrentIsEnabled==0 ||
+           button.CurrentIsOffscreen!=0 || Capture.Epoch()!=epoch) return "changed";
+        var pattern=button.GetCurrentPattern(10000) as IUIAutomationInvokePattern;
+        if(pattern==null) return "unsupported";
+        pattern.Invoke();
+        return "requested";
     }
 }

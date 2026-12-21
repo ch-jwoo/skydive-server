@@ -9,7 +9,6 @@ import skydive_server as s
 
 TOKEN = 'a'*43+'='
 OTHER = 'b'*43+'='
-IDLE = 'idle '+TOKEN
 VOICE = 'voice '+TOKEN
 
 
@@ -25,7 +24,7 @@ class ActivityTests(unittest.TestCase):
         self.watch = s.ActivityMonitor(self.server, 'digest', 180, 5, self.log)
         self.watch.meter = Mock()
         self.watch.meter.sample.return_value = ('quiet', 0)
-        self.state = IDLE
+        self.state = VOICE
         self.actions = []
         def adapter(digest, action, token):
             if action == 'observe':
@@ -43,16 +42,23 @@ class ActivityTests(unittest.TestCase):
             self.now += 5
             self.watch.tick()
 
-    def test_idle_and_confirm(self):
+    def test_no_action_without_capture(self):
+        for state in ('off', 'idle '+TOKEN, 'hidden', 'absent', 'unknown'):
+            self.state = state
+            self.advance(360)
+        self.watch.meter.sample.assert_not_called()
+        self.assertFalse(self.actions)
+
+    def test_capture_return_starts_new_timer(self):
         self.watch.tick()
         self.advance(175)
+        self.state = 'off'
+        self.advance(360)
+        self.state = VOICE
+        self.advance(180)
         self.assertFalse(self.actions)
         self.advance(5)
-        self.assertEqual(self.actions, [('dismiss', TOKEN)])
-        self.state = 'hidden'
-        self.advance(5)
-        self.log.assert_any_call('dismiss_confirmed')
-        self.assertFalse(self.server.session.stopping)
+        self.assertEqual(self.actions, [('halt', TOKEN)])
 
     def test_quiet_reasoning_only_stop_once(self):
         self.state = VOICE
@@ -70,9 +76,10 @@ class ActivityTests(unittest.TestCase):
         self.assertFalse(self.actions)
         self.advance(5)
         self.assertEqual(self.actions, [('halt', TOKEN)])
-        self.state = IDLE.replace(TOKEN, OTHER)
-        self.advance(5)
+        self.state = 'off'
+        self.advance(360)
         self.log.assert_any_call('halt_confirmed')
+        self.assertEqual(self.actions, [('halt', TOKEN)])
 
     def test_unknown_and_sound(self):
         self.state = VOICE
@@ -84,13 +91,13 @@ class ActivityTests(unittest.TestCase):
     def test_new_job_or_activity_resets_timer(self):
         self.watch.tick()
         self.advance(175)
-        self.state = IDLE.replace(TOKEN, OTHER)
+        self.state = VOICE.replace(TOKEN, OTHER)
         self.advance(175)
         self.server.last_activity = self.now
         self.advance(175)
         self.assertFalse(self.actions)
         self.advance(5)
-        self.assertEqual(self.actions, [('dismiss', OTHER)])
+        self.assertEqual(self.actions, [('halt', OTHER)])
 
     def test_draft_unknown_external_work_and_missing(self):
         for state in ('draft', 'busy', 'unknown', 'absent', 'hidden', 'error_COMException'):
@@ -108,7 +115,7 @@ class ActivityTests(unittest.TestCase):
         self.advance(175)
         def submit(*args):
             self.server.waiting.append('job')
-            return IDLE
+            return VOICE
         self.adapter.side_effect = submit
         self.advance(5)
         self.assertEqual(self.adapter.call_args, call('digest','observe','-'))
@@ -149,13 +156,13 @@ class ActivityTests(unittest.TestCase):
         self.advance(5)
         self.server.active = None
         self.advance(5)
-        self.assertEqual(self.actions, [('dismiss', TOKEN)])
+        self.assertEqual(self.actions, [('halt', TOKEN)])
 
     def test_stop_requires_meter_off(self):
         self.watch.attempt = 'halt'
         self.adapter.side_effect = lambda *args: 'unknown'
         for _ in range(3):
-            self.watch.verify('idle')
+            self.watch.verify('off')
         self.log.assert_any_call('halt_unconfirmed')
         self.assertNotIn(call('halt_confirmed'), self.log.call_args_list)
 
@@ -163,7 +170,7 @@ class ActivityTests(unittest.TestCase):
         self.watch.tick()
         self.advance(175)
         def enqueue(event):
-            if event == 'dismiss_attempt':
+            if event == 'halt_attempt':
                 self.server.waiting.append('new')
         self.log.side_effect = enqueue
         self.advance(5)
@@ -179,7 +186,7 @@ class ActivityTests(unittest.TestCase):
     def test_helper_error_releases_server(self):
         self.watch.tick()
         self.advance(175)
-        self.adapter.side_effect = [IDLE, OSError()]
+        self.adapter.side_effect = [VOICE, OSError()]
         with self.assertRaises(OSError):
             self.advance(5)
         self.assertIsNone(self.server.active)

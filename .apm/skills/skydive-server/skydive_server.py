@@ -190,7 +190,7 @@ class ActivityMonitor:
         self.server, self.digest = server, digest
         self.timeout, self.interval, self.log = timeout, interval, log
         self.meter = VoiceMeter(digest)
-        self.token = self.mode = None
+        self.token = None
         self.last = self.checked = time.monotonic()
         self.attempt = None
         self.attempted_token = None
@@ -224,56 +224,49 @@ class ActivityMonitor:
         if now - self.checked > self.interval + 5:
             self.hold('observation_gap')
         self.checked = now
-        match = re.fullmatch(r'(idle|voice) ([A-Za-z0-9+/]{43}=)', raw)
+        if self.attempt:
+            self.verify(raw)
+        match = re.fullmatch(r'voice ([A-Za-z0-9+/]{43}=)', raw)
         if not match:
             self.meter.close()
-            if raw in ('absent', 'hidden') and self.mode is not None:
-                self.mode = self.token = None
+            self.token = None
+            if raw in ('off', 'absent'):
                 self.attempted_token = None
-                self.log('window_' + raw)
-            if raw == 'draft':
-                self.attempted_token = None
-            self.hold('protected_' + (raw if raw in ('busy','absent','hidden','draft') else 'unknown'))
-            if self.attempt:
-                self.verify(raw)
+                self.hold('microphone_off' if raw == 'off' else 'app_absent')
+            else:
+                self.hold('protected_' + (raw if raw in ('busy', 'draft') else 'unknown'))
             return
-        mode, token = match.groups()
-        if mode == 'voice':
-            state, reset = self.meter.sample()
-            if reset > self.last:
-                self.last = reset
-                self.log('sound_or_meter_gap')
-            if state != 'quiet':
-                self.hold('meter_' + state)
-        else:
-            self.meter.close()
-        if self.attempt:
-            self.verify(mode)
+
+        token = match.group(1)
         if self.token != token:
-            self.attempted_token = None
-            if mode != self.mode:
-                self.log('microphone_on' if mode == 'voice' else 'microphone_off')
-            self.token, self.mode = token, mode
+            if self.token is None:
+                self.log('microphone_on')
+            self.token = token
             self.hold('activity_changed')
+        state, reset = self.meter.sample()
+        if reset > self.last:
+            self.last = reset
+            self.log('sound_or_meter_gap')
+        if state != 'quiet':
+            self.hold('meter_' + state)
             return
         if (self.attempt or self.attempted_token == token
                 or now - max(self.last, generation) < self.timeout):
             return
-        action = 'halt' if mode == 'voice' else 'dismiss'
         with s.changed:
             if self.blocked() or generation != s.last_activity:
                 return
             s.active = 'activity-check'
         try:
-            self.attempt, self.checks = action, 0
+            self.attempt, self.checks = 'halt', 0
             self.attempted_token = token
-            self.log(action + '_attempt')
+            self.log('halt_attempt')
             with s.changed:
                 if s.session.stopping or self.stop.is_set() or s.waiting:
                     self.attempt = self.attempted_token = None
                     return
-            result = adapter(self.digest, action, token)
-            self.log(action + ('_requested' if result == 'requested' else '_unconfirmed'))
+            result = adapter(self.digest, 'halt', token)
+            self.log('halt_requested' if result == 'requested' else 'halt_unconfirmed')
         finally:
             with s.changed:
                 s.active = None
@@ -281,9 +274,7 @@ class ActivityMonitor:
 
     def verify(self, state):
         self.checks += 1
-        confirmed = self.attempt == 'dismiss' and state in ('absent', 'hidden')
-        if self.attempt == 'halt' and state in ('idle', 'hidden'):
-            confirmed = adapter(self.digest, 'meter', '-') == 'off'
+        confirmed = state == 'off' and adapter(self.digest, 'meter', '-') == 'off'
         if confirmed:
             self.log(self.attempt + '_confirmed')
         elif self.checks >= 3:
@@ -336,7 +327,7 @@ def cli(*args):
 
 
 def adapter(digest, action, ticket, text=''):
-    if action in ('halt', 'dismiss'):
+    if action == 'halt':
         valid = re.fullmatch(r'[A-Za-z0-9+/]{43}=', ticket)
     else:
         valid = action in ('prepare', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
@@ -908,9 +899,9 @@ def sdk_available():
 
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
-    'Activity.cs': 'dc972d4623d91bf860d96a3484e54b2f6d6ddd4e72f8788d88910d275a56e7a9',
+    'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
     'Client.cs': '2c345433fbcab7cc42e5df2dbdd957693e78c62ede428744258e7180e14f4d79',
-    'Dispatch.cs': '2ca7977ab1e1d545d65ba090f3078f378c40e5e7b0be3d6ca5a230c186063701',
+    'Dispatch.cs': '3685c624fdada880b78b888b29942449b8ba149a189200c381be813ce06d4547',
     'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
     'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
     'TaskStore.cs': 'c9346a193ce316484dceda7b3760dd97ceaca6b880d807a508fcdc83ba16cb3b',
