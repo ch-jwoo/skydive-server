@@ -69,6 +69,15 @@ internal sealed class TaskStore : IDisposable {
             return sqlite3_column_int64(stmt,0);
         } finally { sqlite3_finalize(stmt); }
     }
+    internal bool Unfinished() {
+        return Scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE json_extract(CAST(record AS TEXT),'$.state') IS NOT 'done')")!=0;
+    }
+    internal string ActivityMark() {
+        // History IDs are opaque text. Include revisions of existing rows too.
+        const string relevant=" FROM history_items WHERE kind IN ('command','command_result','user_text')";
+        return Profile+"|"+HighWater()+"|"+Scalar("SELECT COALESCE(MAX(rowid),0)"+relevant)
+            +"|"+Scalar("SELECT COALESCE(SUM(max(1,revision)),0)"+relevant);
+    }
     internal long HighWater() { return Scalar("SELECT IFNULL(MAX(id),0) FROM tasks"); }
     static void Check(int rc) { if(rc!=0) throw new IOException("只读任务库操作失败，SQLite "+rc); }
     IntPtr Prepare(string sql) {

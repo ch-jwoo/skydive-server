@@ -157,46 +157,6 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(reply['progress_updates'], 1)
         self.assertEqual(self.session.pending, 'ZK123456')
 
-    @patch.object(s, 'close_skydive_window')
-    def test_close_after_last_completion(self, close):
-        self.assertIsNone(self.session.close_at)
-        start = time.monotonic()
-        self.call('submit one')
-        self.assertGreaterEqual(self.session.close_at, start + 180)
-        self.assertLessEqual(self.session.close_at, time.monotonic() + 180)
-        self.session.close_at -= 179
-        self.server.close_if_idle()
-        close.assert_not_called()
-        self.call('submit two')
-        self.assertGreaterEqual(self.session.close_at, start + 180)
-        self.session.close_at -= 181
-        self.call('status')
-        self.server.close_if_idle()
-        self.server.close_if_idle()
-        close.assert_called_once_with()
-
-    @patch.object(s, 'close_skydive_window')
-    def test_no_close_during_work_or_uncertainty(self, close):
-        self.call('submit one')
-        work = self.hold()
-        self.session.close_at = 0
-        self.server.close_if_idle()
-        self.release.set()
-        work.result()
-        self.assertGreater(self.session.close_at, time.monotonic())
-        self.session.pending = 'unknown'
-        self.session.close_at = 0
-        self.server.close_if_idle()
-        close.assert_not_called()
-
-    @patch.object(s, 'close_skydive_window')
-    def test_no_close_with_draft_or_external_work(self, close):
-        for state, draft in [('idle', True), ('working', False), ('active', False)]:
-            self.session.close_at = 0
-            self.session.invoke = lambda action: dict(state=state, draft=draft, ready=True, result_store=True)
-            self.server.close_if_idle()
-        close.assert_not_called()
-
     def test_no_idle_limit_until_stop(self):
         self.server.last_activity -= 7 * 86400
         self.assertFalse(self.server.expired(0))

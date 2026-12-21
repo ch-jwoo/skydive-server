@@ -93,37 +93,235 @@ def verified(exe, digest):
         yield
 
 
-def close_skydive_window():
-    """Request a normal close only for the packaged Skydive window on this desktop."""
-    from ctypes import wintypes as w
-    user = ctypes.WinDLL('user32')
-    kernel = ctypes.WinDLL('kernel32')
-    user.FindWindowW.restype = w.HWND
-    kernel.OpenProcess.restype = w.HANDLE
-    hwnd = w.HWND(user.FindWindowW('WinUIDesktopWin32WindowClass', 'Skydive'))
-    if not hwnd or not user.IsWindowVisible(hwnd):
+class ActivityLog:
+    """Only fixed event names and counts. Never store text, audio or task identifiers."""
+    limit = 1024 * 1024
+
+    def __init__(self, folder):
+        self.path = folder / 'skydive-activity.log'
+        self.previous = None
+        self.count = 0
+        self.last = 0
+
+    def __call__(self, event):
+        import tempfile
+        now = time.monotonic()
+        if event == self.previous and now - self.last < 60:
+            self.count += 1
+            return
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        repeat = f' previous_repeats={self.count}' if self.count else ''
+        entry = f'{stamp} {event}{repeat}\n'.encode('ascii')
+        tmp = None
+        try:
+            old = b''
+            if self.path.exists():
+                if self.path.resolve() != self.path.absolute() or not self.path.is_file():
+                    return
+                with self.path.open('rb') as f:
+                    f.seek(max(0, os.fstat(f.fileno()).st_size - self.limit))
+                    old = f.read(self.limit)
+            if len(old) + len(entry) > self.limit:
+                old = old[-self.limit//2:].partition(b'\n')[2]
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as f:
+                tmp = Path(f.name)
+                f.write(old + entry)
+            os.replace(tmp, self.path)
+            self.previous, self.last, self.count = event, now, 0
+        except OSError:
+            pass
+        finally:
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+class VoiceMeter:
+    """Only run while a voice session is observable. A missed sample invalidates silence."""
+    def __init__(self, digest):
+        self.digest = digest
+        self.proc = None
+        self.latest = (0, 0, 'unknown')
+
+    def read(self, proc):
+        reset = 0
+        last = 0
+        for line in proc.stdout:
+            now = time.monotonic()
+            state = {b'quiet': 'quiet', b'sound': 'sound'}.get(line.strip(), 'unknown')
+            if now - last > 2.5 or state != 'quiet':
+                reset = now
+            last = now
+            self.latest = now, reset, state
+
+    def sample(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self.close()
+            exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(self.digest+'.exe')
+            with verified(exe, self.digest):
+                self.proc = subprocess.Popen([str(exe), 'listen', '-'], cwd=exe.parent,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            self.reader = threading.Thread(target=self.read, args=(self.proc,), daemon=True)
+            self.reader.start()
+        last, reset, state = self.latest
+        if time.monotonic() - last > 2.5:
+            return 'unknown', time.monotonic()
+        return state, reset
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.stdin.close()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()  # our meter helper only
+                self.proc.wait()
+            self.reader.join()
+            self.proc.stdout.close()
+            self.proc = None
+            self.latest = (0, 0, 'unknown')
+
+
+class ActivityMonitor:
+    def __init__(self, server, digest, timeout, interval, log):
+        self.server, self.digest = server, digest
+        self.timeout, self.interval, self.log = timeout, interval, log
+        self.meter = VoiceMeter(digest)
+        self.token = self.mode = None
+        self.last = self.checked = time.monotonic()
+        self.attempt = None
+        self.attempted_token = None
+        self.checks = 0
+        self.stop = threading.Event()
+
+    def blocked(self):
+        s = self.server
+        return (s.active or s.waiting or s.session.pending is not None or
+                s.session.stopping or self.stop.is_set())
+
+    def hold(self, reason):
+        self.last = time.monotonic()
+        self.log(reason)
+
+    def tick(self):
+        if not self.timeout:
+            return
+        s = self.server
+        with s.changed:
+            blocked = bool(self.blocked())
+            protected = bool(s.running_job or s.waiting or s.session.pending is not None)
+            generation = s.last_activity
+        if blocked:
+            if protected:
+                self.hold('protected_request')
+                self.meter.close()
+            return
+        raw = adapter(self.digest, 'observe', '-')
+        now = time.monotonic()
+        if now - self.checked > self.interval + 5:
+            self.hold('observation_gap')
+        self.checked = now
+        match = re.fullmatch(r'(idle|voice) ([A-Za-z0-9+/]{43}=)', raw)
+        if not match:
+            self.meter.close()
+            if raw in ('absent', 'hidden') and self.mode is not None:
+                self.mode = self.token = None
+                self.attempted_token = None
+                self.log('window_' + raw)
+            if raw == 'draft':
+                self.attempted_token = None
+            self.hold('protected_' + (raw if raw in ('busy','absent','hidden','draft') else 'unknown'))
+            if self.attempt:
+                self.verify(raw)
+            return
+        mode, token = match.groups()
+        if mode == 'voice':
+            state, reset = self.meter.sample()
+            if reset > self.last:
+                self.last = reset
+                self.log('sound_or_meter_gap')
+            if state != 'quiet':
+                self.hold('meter_' + state)
+        else:
+            self.meter.close()
+        if self.attempt:
+            self.verify(mode)
+        if self.token != token:
+            self.attempted_token = None
+            if mode != self.mode:
+                self.log('microphone_on' if mode == 'voice' else 'microphone_off')
+            self.token, self.mode = token, mode
+            self.hold('activity_changed')
+            return
+        if (self.attempt or self.attempted_token == token
+                or now - max(self.last, generation) < self.timeout):
+            return
+        action = 'halt' if mode == 'voice' else 'dismiss'
+        with s.changed:
+            if self.blocked() or generation != s.last_activity:
+                return
+            s.active = 'activity-check'
+        try:
+            self.attempt, self.checks = action, 0
+            self.attempted_token = token
+            self.log(action + '_attempt')
+            with s.changed:
+                if s.session.stopping or self.stop.is_set() or s.waiting:
+                    self.attempt = self.attempted_token = None
+                    return
+            result = adapter(self.digest, action, token)
+            self.log(action + ('_requested' if result == 'requested' else '_unconfirmed'))
+        finally:
+            with s.changed:
+                s.active = None
+                s.changed.notify_all()
+
+    def verify(self, state):
+        self.checks += 1
+        confirmed = self.attempt == 'dismiss' and state in ('absent', 'hidden')
+        if self.attempt == 'halt' and state in ('idle', 'hidden'):
+            confirmed = adapter(self.digest, 'meter', '-') == 'off'
+        if confirmed:
+            self.log(self.attempt + '_confirmed')
+        elif self.checks >= 3:
+            self.log(self.attempt + '_unconfirmed')
+        else:
+            return
+        self.attempt = None
+        self.last = time.monotonic()
+
+    def run(self):
+        try:
+            while not self.stop.wait(self.interval):
+                try:
+                    self.tick()
+                except Exception:
+                    self.hold('observation_error')
+        finally:
+            self.meter.close()
+
+
+@contextmanager
+def monitor_activity(server, path, digest, settings):
+    timeout, interval = settings
+    log = ActivityLog(path.parent)
+    if not timeout or not digest:
+        log('disabled' if not timeout else 'adapter_unavailable')
+        yield
         return
-    pid = w.DWORD()
-    user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    handle = w.HANDLE(kernel.OpenProcess(0x1000, False, pid))
-    if not handle:
-        return
+    monitor = ActivityMonitor(server, digest, timeout, interval, log)
+    thread = threading.Thread(target=monitor.run, daemon=True)
+    log('monitor_started')
+    thread.start()
     try:
-        family = ctypes.create_unicode_buffer(256)
-        size = w.DWORD(len(family))
-        if kernel.GetPackageFamilyName(handle, ctypes.byref(size), family) != 0:
-            return
-        path = ctypes.create_unicode_buffer(32768)
-        size = w.DWORD(len(path))
-        if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
-            return
-        owner = w.DWORD()
-        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if (family.value == 'OpenAI.Codex_2p2nqsd0c76g0' and owner.value == pid.value
-                and Path(path.value).name.lower() == 'skydive.exe'):
-            user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+        yield
     finally:
-        kernel.CloseHandle(handle)
+        monitor.stop.set()
+        thread.join()
+        log('monitor_stopped')
 
 
 def cli(*args):
@@ -138,7 +336,11 @@ def cli(*args):
 
 
 def adapter(digest, action, ticket, text=''):
-    if not re.fullmatch('[a-f0-9]{64}', digest) or (action not in ('prepare', 'inspect', 'activate', 'expand') and not re.fullmatch('ZK[0-9]{6}', ticket)):
+    if action in ('halt', 'dismiss'):
+        valid = re.fullmatch(r'[A-Za-z0-9+/]{43}=', ticket)
+    else:
+        valid = action in ('prepare', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
+    if not re.fullmatch('[a-f0-9]{64}', digest) or not valid:
         raise ValueError('Invalid adapter or ticket')
     exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(digest+'.exe')
     with verified(exe, digest):
@@ -274,7 +476,6 @@ class Session:
             self.tasks.setdefault('check-draft', CHECK)
         self.pending = None
         self.ids = set()
-        self.close_at = None
         self.stopping = False
 
     def preflight(self, mode='status', check=None, attempted=None):
@@ -292,9 +493,7 @@ class Session:
                         return refusal
                     attempted.add(reason)
                     outcome = self.invoke.panel(RECOVERY_ACTION[reason])
-                    if outcome in ('activated', 'expanded'):
-                        self.close_at = None
-                    else:
+                    if outcome not in ('activated', 'expanded'):
                         reason = outcome
             if attempted and status.get('draft') is True:
                 reason = 'draft_present'
@@ -388,7 +587,6 @@ class Session:
                 if isinstance(self.invoke, Dispatch):
                     result['draft_cleanup'] = self.invoke.finish(ticket)
                 self.pending = None
-                self.close_at = time.monotonic() + 180
             return result
         return dict(state='unconfirmed', id=ticket, reason=result.get('reason', result.get('state')))
 
@@ -479,27 +677,6 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
             super().process_request_thread(sock, address)
         finally:
             self.admission.release()
-
-    def close_if_idle(self):
-        with self.changed:
-            session = self.session
-            if (session.close_at is None or time.monotonic() < session.close_at
-                    or self.active or self.waiting or session.stopping or session.pending is not None):
-                return
-            self.active = 'idle-check'
-            session.close_at = None
-        try:
-            status = session.invoke('status')
-            with self.changed:
-                if (not self.waiting and not session.stopping and status.get('state') == 'idle'
-                        and ready(status)):
-                    close_skydive_window()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        finally:
-            with self.changed:
-                self.active = None
-                self.changed.notify_all()
 
     def expired(self, idle):
         with self.changed:
@@ -694,7 +871,7 @@ def lifecycle_log(path, idle):
                 pass
 
 
-def serve(path, background=False, digest=None, discard=None, idle=0):
+def serve(path, background=False, digest=None, discard=None, idle=0, activity=(180, 5)):
     key = secrets.token_bytes(32)
     invoke = Dispatch(digest) if digest else cli
     with Server(Session({'check': CHECK}, invoke), key) as server:
@@ -716,9 +893,9 @@ def serve(path, background=False, digest=None, discard=None, idle=0):
                 if not background:
                     print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
                 server.timeout = 0.5
-                while not server.expired(idle):
-                    server.handle_request()
-                    server.close_if_idle()
+                with monitor_activity(server, path, digest, activity):
+                    while not server.expired(idle):
+                        server.handle_request()
             finally:
                 path.unlink(missing_ok=True)
             record('exit idle_timeout' if server.idle_expired else 'exit stop')
@@ -731,13 +908,14 @@ def sdk_available():
 
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
-    'Client.cs': '5239db9a44f65e3b9133299e5d6f6a24e674dd08dfc1b663183fb8ba2b05cd45',
-    'Dispatch.cs': '0fb9a0e1c8f4a5605435bb8a85d2d9db95ac9bc250e393c5fe72364b788f2ac1',
+    'Activity.cs': 'dc972d4623d91bf860d96a3484e54b2f6d6ddd4e72f8788d88910d275a56e7a9',
+    'Client.cs': '2c345433fbcab7cc42e5df2dbdd957693e78c62ede428744258e7180e14f4d79',
+    'Dispatch.cs': '2ca7977ab1e1d545d65ba090f3078f378c40e5e7b0be3d6ca5a230c186063701',
     'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
     'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
-    'TaskStore.cs': '320c104ce9b01c5de3b7aa2d5783a7b20bb0985099f5ff1f09abe1db672ff22f',
+    'TaskStore.cs': 'c9346a193ce316484dceda7b3760dd97ceaca6b880d807a508fcdc83ba16cb3b',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
-    'build.py': 'b402bc0bdc2c0b4647a1ee1d4f8bb796683fc2d5b6773cba570e11bc5189d913',
+    'build.py': '458778d75bf56e5288df8ba3636b6a2477a7433ffbce5b1b4fd29df13ceee584',
 }
 
 
@@ -763,7 +941,7 @@ class StartupFailure(SystemExit):
                             reason=reason, hint=hint, **codes)
 
 
-def elevate(discard=None, idle=0):
+def elevate(discard=None, idle=0, activity=(180, 5)):
     # Bind the elevated process to exactly the reviewed bytes at launch.
     source = Path(__file__).resolve()
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -777,7 +955,8 @@ def elevate(discard=None, idle=0):
         "exec(compile(b,str(p),'exec'),{'__name__':'__main__','__file__':str(p)})"
     )
     exe = Path(sys._base_executable).resolve()
-    options = ['--idle-seconds', str(idle)]
+    options = ['--idle-seconds', str(idle), '--activity-timeout', str(activity[0]),
+               '--activity-check-interval', str(activity[1])]
     build = source.parent/'windows/build.py'
     if build.is_file() and sdk_available():
         output = build_adapter(build.parent)
@@ -838,7 +1017,7 @@ def available_port():
             raise SystemExit('Port 47826 unavailable. Check for startup or another listener. No launch.') from None
 
 
-def start(path, discard=None, idle=0):
+def start(path, discard=None, idle=0, activity=(180, 5)):
     with startup_lock(path):
         key = None
         if path.exists():
@@ -857,7 +1036,7 @@ def start(path, discard=None, idle=0):
                 return 'already_running'
         available_port()
         print('Local session key holders can request desktop actions.', file=sys.stderr)
-        elevate(discard, idle)
+        elevate(discard, idle, activity)
         for _ in range(150):
             # The new listener binds before publishing its key. Never challenge
             # it with the stale key or retry a genuine authentication failure.
@@ -888,9 +1067,14 @@ def main():
     parser.add_argument('--stdin', action='store_true')
     parser.add_argument('--idle-seconds', type=int, default=0,
                         help='0 keeps the server running (default), 60-86400 enables idle expiry')
+    parser.add_argument('--activity-timeout', type=int, default=180)
+    parser.add_argument('--activity-check-interval', type=int, default=5)
     parser.add_argument('--adapter', help=argparse.SUPPRESS)
     parser.add_argument('--discard', help='Clear only an explicitly identified unsent ticket at startup')
     args = parser.parse_args()
+    args.activity = (args.activity_timeout, args.activity_check_interval)
+    if not 1 <= args.activity_check_interval <= 60 or not 0 <= args.activity_timeout <= 86400:
+        parser.error('Activity timeout must be 0-86400 and interval 1-60 seconds')
     if args.idle_seconds and not 60 <= args.idle_seconds <= 86400:
         parser.error('Idle timeout must be 0 or between 60 and 86400 seconds')
     if args.stdin:
@@ -908,12 +1092,12 @@ def main():
         if not ctypes.windll.shell32.IsUserAnAdmin():
             raise SystemExit('Administrator approval required')
         serve(path, background=True,
-              digest=args.adapter, discard=args.discard, idle=args.idle_seconds)
+              digest=args.adapter, discard=args.discard, idle=args.idle_seconds, activity=args.activity)
         return
     if args.action == 'serve':
         if args.name:
             parser.error('Unexpected argument')
-        serve(path, idle=args.idle_seconds)
+        serve(path, idle=args.idle_seconds, activity=args.activity)
         return
     if bool(args.name) != (args.action in ('run', 'submit', 'result', 'restore')):
         parser.error('Expected run NAME, submit TASK, result ID, restore ID, status or list')
@@ -928,7 +1112,7 @@ def client(path, args):
     startup = None
     if args.action == 'start':
         try:
-            startup = start(path, args.discard, args.idle_seconds)
+            startup = start(path, args.discard, args.idle_seconds, getattr(args, 'activity', (180, 5)))
         except StartupFailure as failure:
             print(json.dumps(failure.details))
             return 1

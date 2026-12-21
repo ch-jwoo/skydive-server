@@ -44,6 +44,7 @@ internal static class Dispatch {
         return !String.IsNullOrEmpty(text) && Ticket.Hash(text)==t.RequestHash;
     }
     static string Run(string action,string id) {
+        if(action=="listen" || action=="observe" || action=="meter" || action=="halt" || action=="dismiss") return Activity.Run(action,id);
         if(action=="inspect" || action=="activate" || action=="expand") return Panel(action);
         if(action=="prepare") {
             string task=Console.In.ReadToEnd();

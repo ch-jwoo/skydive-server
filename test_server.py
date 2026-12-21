@@ -183,7 +183,7 @@ class Tests(unittest.TestCase):
     def test_start(self, request, port):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch:
             path = Path(tmp)/'key'
-            launch.side_effect = lambda discard, idle: path.write_bytes(secrets.token_bytes(32))
+            launch.side_effect = lambda discard, idle, activity: path.write_bytes(secrets.token_bytes(32))
             self.assertEqual(s.start(path), 'started')
             self.assertEqual(s.start(path), 'already_running')
             with self.assertRaises(SystemExit):

@@ -22,6 +22,8 @@ internal sealed class Snapshot {
         }
     }
     internal IntPtr Root;
+    internal IntPtr MainWindow;
+    internal IUIAutomationElement StopButton;
     internal IUIAutomationElement Field, OpenButton;
     internal IUIAutomationValuePattern Value;
 
@@ -59,6 +61,10 @@ internal sealed class Client {
         string id=e.CurrentAutomationId, name=e.CurrentName??"";
         int type=e.CurrentControlType;
         if(id=="SavedDraft" && name.Length>0) s.HasDraft=true;
+        if(type==50000 && (id=="StopAction" || id=="Stop" || name=="Stop Skydive" || name=="停止 Skydive")) {
+            if(s.StopButton!=null && api.CompareElements(s.StopButton,e)==0) s.Ambiguous=true;
+            s.StopButton=e;
+        }
         if(id=="StopHint" || id=="StopAction" || (type==50000 &&
             (id=="Stop" || name=="Stop Skydive" || name=="停止 Skydive"))) s.Stopped=true;
         if(name=="Working" || name=="正在工作" || name=="工作中") s.Working=true;
@@ -101,6 +107,10 @@ internal sealed class Client {
 
             if(cls=="OpenAI.Skydive.Overlay") continue;
             s.Window=true;
+            if(cls=="WinUIDesktopWin32WindowClass" && Native.Title(h)=="Skydive") {
+                if(s.MainWindow!=IntPtr.Zero) s.Ambiguous=true;
+                s.MainWindow=h;
+            }
             try {
                 var nodes=Nodes(h).ToList();
                 if(nodes.Count>320) s.Incomplete=true;
