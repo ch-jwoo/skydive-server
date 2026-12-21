@@ -270,12 +270,46 @@ class Tests(unittest.TestCase):
                 return True
             server.return_value.__enter__.return_value.expired.side_effect = finish
             server.return_value.__enter__.return_value.idle_expired = False
-            s.serve(path, background=True)
+            with patch.object(s, 'watch_exit', side_effect=OSError):
+                s.serve(path, background=True)
             self.assertFalse(path.exists())
             log, = path.parent.glob("skydive-server-*.log")
             events = log.read_text()
             self.assertIn("idle_seconds=0", events)
             self.assertIn("exit stop", events)
+            if s.os.name == 'nt':
+                self.assertIn('watcher unavailable error=OSError', events)
+
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows process handles')
+    def test_exit_watcher(self):
+        for forced in (False, True):
+            with self.subTest(forced=forced), TemporaryDirectory() as tmp:
+                script = """
+import os, sys, skydive_server as s
+with s.lifecycle_log(s.Path(sys.argv[1]), 0, watch=True) as record:
+    if sys.argv[2] == 'True':
+        os._exit(37)
+    record('exit stop')
+"""
+                child = s.subprocess.run([s.sys.executable, '-B', '-c', script,
+                                          str(Path(tmp)/'session'), str(forced)],
+                                         cwd=Path(s.__file__).parent, timeout=10)
+                code = 37 if forced else 0
+                self.assertEqual(child.returncode, code)
+                log = next(Path(tmp).glob('*.log'))
+                for _ in range(100):
+                    content = log.read_text()
+                    if 'process_exit' in content:
+                        try:
+                            log.unlink()  # Wait for the watcher to close stdout.
+                            break
+                        except PermissionError:
+                            pass
+                    time.sleep(0.05)
+                self.assertIn('watcher pid=', content)
+                self.assertEqual('exit stop' in content, not forced)
+                self.assertTrue(content.rstrip().endswith(
+                    f'process_exit code={code} hex=0x{code:08X}'), content)
 
     def test_log_retention(self):
         with TemporaryDirectory() as tmp:

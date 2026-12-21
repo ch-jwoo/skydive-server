@@ -832,8 +832,35 @@ def prune_run_logs(current):
             continue
 
 
+# Wait on the original process object, even if its PID is later reused.
+# stdout inherits the exclusive run log's file position. Never reopen its path.
+EXIT_WATCHER = """
+import _winapi, sys, time
+handle = int(sys.argv[1])
+_winapi.WaitForSingleObject(handle, _winapi.INFINITE)
+code = _winapi.GetExitCodeProcess(handle) & 0xffffffff
+print(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+      f'process_exit code={code} hex=0x{code:08X}', flush=True)
+"""
+
+
+def watch_exit(log):
+    import _winapi
+    process = _winapi.GetCurrentProcess()
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = _winapi.DuplicateHandle(process, process, process, 0x101000, True, 0)
+    try:
+        startup = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [handle]})
+        return subprocess.Popen(
+            [sys._base_executable, '-I', '-S', '-c', EXIT_WATCHER, str(handle)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.DEVNULL,
+            startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 @contextmanager
-def lifecycle_log(path, idle):
+def lifecycle_log(path, idle, *, watch=False):
     # Create a new file for each elevated run. Never append through an existing link.
     log = None
     def record(event):
@@ -850,6 +877,12 @@ def lifecycle_log(path, idle):
         except OSError:
             pass
         record(f'start pid={os.getpid()} idle_seconds={idle}')
+        if watch and log is not None and os.name == 'nt':
+            try:
+                watcher = watch_exit(log)
+                record(f'watcher pid={watcher.pid}')
+            except (OSError, ValueError) as exc:
+                record(f'watcher unavailable error={type(exc).__name__}')
         yield record
     except BaseException as exc:
         record(f'exit error={type(exc).__name__}')
@@ -877,7 +910,7 @@ def serve(path, background=False, digest=None, discard=None, idle=0, activity=(1
                 fresh.unlink(missing_ok=True)
         else:
             write_key(path, key)
-        with lifecycle_log(path, idle) as record:
+        with lifecycle_log(path, idle, watch=background) as record:
             try:
                 if discard:
                     adapter(digest, 'clear', discard)
