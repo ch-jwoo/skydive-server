@@ -44,6 +44,8 @@ apm install -g "$PWD" --target codex,claude
 ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKILL.md
 ```
 
+A missing session key cannot establish a previous UAC cancellation. After a start attempt, use its JSON output and do not relaunch. For `start_failed`, stop on `elevation_cancelled` (Windows error 1223) or `access_denied` without bypassing UAC. For `launch_failed`, check Windows Python and file access. For `startup_unconfirmed`, check `status` once, then inspect port 47826 and outstanding work if unresolved.
+
 Both skill paths should appear. Installation leaves the server stopped if offline. Open a new Codex or Claude Code session and try “Use Skydive to read the current window title once.” A real task can consume account allowance. Before submission, if `status` or `list` reports `state=offline` (missing session key or connection refused, including WinError 10061), the skill tries `start` once if permitted before switching tools. Busy, timeout and authentication errors do not trigger startup. Check the returned status before submitting. Stop on denial or cancellation. If startup is unavailable and the task is definitely unsent, explain and use permitted computer use subject to user restrictions. Never replay uncertain work through another tool. Approve Windows UAC yourself. For manual checks in WSL use `sh ./wsl-client.sh status` or `sh ./wsl-client.sh start`.
 
 ## Connection and UI recovery
@@ -78,9 +80,10 @@ Expected result: state=result, request_matched=true and text=SKY-SERVER-7391. Ve
 ## Shared session
 
 - Every authenticated client can use `submit "Read the active window title"` immediately after startup. There is no per-request consent dialog.
-- Three minutes after the last confirmed completion or failure, the server requests a normal close of the visible Skydive window if the app is idle and the composer is empty. Pending or queued work prevents closing. The server stays available until its own idle expiry.
+- Three minutes after the last confirmed completion or failure, the server requests a normal close of the visible Skydive window if the app is idle and the composer is empty. Pending or queued work prevents closing. Closing the window leaves the server running.
 - With guarded=true, use `sh ./wsl-client.sh submit --stdin < request.txt` to keep the task out of client and adapter arguments. Input is one trimmed printable UTF-8 line, up to 800 UTF-16 units, with no leading hyphen. Avoid secrets even with stdin.
-- Default idle expiry is one hour. Finishing a job or restore resets it. Read-only checks do not. The allowed range is 60–86400 seconds. Stop explicitly after use.
+- By default the server runs until you issue `stop` (`--idle-seconds 0`). To enable automatic shutdown, use `start --idle-seconds 600` (60–86400 seconds). Jobs and restores reset the timer. Read-only checks do not. Changes take effect on the next launch.
+- Each run writes UTC start and exit events to a new `%LOCALAPPDATA%\skydive-server-*.log` when possible. Only the latest 32 runs are kept (up to 512 bytes each). A forced termination may leave only the start event.
 
 Guarded mode uses CLI-compatible ticket creation, checked UI submission and CLI result polling. It preserves unrelated drafts. To recover an identified unsent draft after shutdown, supply `--discard ID` at startup. This checks the task store and full draft hash. Without the SDK the server uses upstream run and cannot perform guarded cleanup. Stop pre-release servers with their matching clients before upgrading.
 

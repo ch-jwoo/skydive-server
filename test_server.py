@@ -151,6 +151,8 @@ class Tests(unittest.TestCase):
                     reply = json.loads(output.call_args.args[0])
                     self.assertEqual(reply['state'], 'offline')
                     self.assertIn(reason, reply['hint'])
+                    self.assertEqual(reply['reason'], 'missing_session_key' if not path.exists() else 'connection_refused')
+                    self.assertFalse(reply['can_submit'])
                     path.write_bytes(bytes(32))
                 for error in (TimeoutError, PermissionError, ValueError):
                     request.side_effect = error()
@@ -193,6 +195,39 @@ class Tests(unittest.TestCase):
                 s.start(path)
             self.assertFalse(path.exists())
 
+    def test_launch_failure_report(self):
+        with TemporaryDirectory() as tmp, patch.dict(s.os.environ, LOCALAPPDATA=tmp), patch.object(
+                s, 'sdk_available', return_value=False), patch.object(s, 'available_port'), patch.object(
+                s.ctypes, 'WinDLL', create=True) as lib, patch.object(
+                s.ctypes, 'set_last_error', create=True) as clear, patch.object(
+                s.ctypes, 'get_last_error', create=True) as last, patch('builtins.print') as output:
+            path = Path(tmp)/'session'
+            args = Namespace(action='start', discard=None, idle_seconds=3600)
+            launch = lib.return_value.ShellExecuteW
+            for code, error, reason in ((5, 1223, 'elevation_cancelled'), (5, 0, 'access_denied'),
+                                        (2, 2, 'launch_failed'), (0, 0, 'launch_failed')):
+                launch.reset_mock()
+                clear.reset_mock()
+                launch.return_value = code
+                last.return_value = error
+                self.assertEqual(s.client(path, args), 1)
+                reply = json.loads(output.call_args.args[0])
+                self.assertEqual(reply['state'], 'start_failed')
+                self.assertEqual(reply['reason'], reason)
+                self.assertEqual(reply['winerror'], error or None)
+                self.assertNotIn(tmp, str(reply))
+                clear.assert_called_once_with(0)
+                launch.assert_called_once()
+                self.assertFalse(path.exists())
+
+    def test_unconfirmed_start(self):
+        with TemporaryDirectory() as tmp, patch.object(s, 'available_port'), patch.object(
+                s, 'elevate') as launch, patch.object(s.time, 'sleep'):
+            with self.assertRaises(s.StartupFailure) as failure:
+                s.start(Path(tmp)/'session')
+            self.assertEqual(failure.exception.details['reason'], 'startup_unconfirmed')
+            launch.assert_called_once()
+
     def test_start_recovery(self):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch, patch.object(
                 s, 'request') as probe, patch.object(s, 'available_port') as port:
@@ -230,11 +265,30 @@ class Tests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), old)
             server.side_effect = None
             def finish(idle):
+                self.assertEqual(idle, 0)
                 self.assertNotEqual(path.read_bytes(), old)
                 return True
             server.return_value.__enter__.return_value.expired.side_effect = finish
+            server.return_value.__enter__.return_value.idle_expired = False
             s.serve(path, background=True)
             self.assertFalse(path.exists())
+            log, = path.parent.glob("skydive-server-*.log")
+            events = log.read_text()
+            self.assertIn("idle_seconds=0", events)
+            self.assertIn("exit stop", events)
+
+    def test_log_retention(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            unrelated = folder / 'skydive-server-user.log'
+            unrelated.touch()
+            for _ in range(s.MAX_RUN_LOGS + 3):
+                with s.lifecycle_log(folder / 'session', 0) as record:
+                    record('exit stop')
+            runs = set(folder.glob('*.log')) - {unrelated}
+            self.assertTrue(unrelated.exists())
+            self.assertEqual(len(runs), s.MAX_RUN_LOGS)
+            self.assertTrue(all(item.stat().st_size <= 512 for item in runs))
 
     @unittest.skipUnless(s.os.name == 'nt', 'Windows launch arguments')
     def test_windows_args(self):

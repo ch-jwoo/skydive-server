@@ -454,6 +454,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = False
 
     def __init__(self, session, key, address=ADDRESS):
+        self.idle_expired = False
         self.last_activity = time.monotonic()
         self.session, self.key = session, key
         self.changed = threading.Condition()
@@ -502,7 +503,9 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
     def expired(self, idle):
         with self.changed:
-            if not self.active and not self.waiting and time.monotonic()-self.last_activity >= idle:
+            if (idle and not self.session.stopping and not self.active and not self.waiting
+                    and time.monotonic() - self.last_activity >= idle):
+                self.idle_expired = True
                 self.session.stopping = True
             return self.session.stopping and not self.active
 
@@ -642,7 +645,56 @@ def valid_task(task):
             and task.isprintable() and len(task.encode('utf-16-le')) <= 1600)
 
 
-def serve(path, background=False, digest=None, discard=None, idle=3600):
+MAX_RUN_LOGS = 32
+
+
+def prune_run_logs(current):
+    # Only remove files matching our exact random run name, never the active log.
+    previous = []
+    for item in current.parent.glob('skydive-server-*.log'):
+        if item != current and re.fullmatch(r'skydive-server-[0-9a-f]{16}\.log', item.name):
+            try:
+                previous.append((item.lstat().st_mtime_ns, item))
+            except OSError:
+                continue
+    for _, item in sorted(previous, reverse=True)[MAX_RUN_LOGS - 1:]:
+        try:
+            item.unlink()
+        except OSError:
+            continue
+
+
+@contextmanager
+def lifecycle_log(path, idle):
+    # Create a new file for each elevated run. Never append through an existing link.
+    log = None
+    def record(event):
+        if log is not None:
+            try:
+                print(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), event[:200], file=log, flush=True)
+            except OSError:
+                pass
+    try:
+        try:
+            current = path.with_name(f'skydive-server-{secrets.token_hex(8)}.log')
+            log = current.open('x', encoding='ascii', errors='replace')
+            prune_run_logs(current)
+        except OSError:
+            pass
+        record(f'start pid={os.getpid()} idle_seconds={idle}')
+        yield record
+    except BaseException as exc:
+        record(f'exit error={type(exc).__name__}')
+        raise
+    finally:
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
+
+
+def serve(path, background=False, digest=None, discard=None, idle=0):
     key = secrets.token_bytes(32)
     invoke = Dispatch(digest) if digest else cli
     with Server(Session({'check': CHECK}, invoke), key) as server:
@@ -657,17 +709,19 @@ def serve(path, background=False, digest=None, discard=None, idle=3600):
                 fresh.unlink(missing_ok=True)
         else:
             write_key(path, key)
-        try:
-            if discard:
-                adapter(digest, 'clear', discard)
-            if not background:
-                print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
-            server.timeout = 0.5
-            while not server.expired(idle):
-                server.handle_request()
-                server.close_if_idle()
-        finally:
-            path.unlink(missing_ok=True)
+        with lifecycle_log(path, idle) as record:
+            try:
+                if discard:
+                    adapter(digest, 'clear', discard)
+                if not background:
+                    print('Listening on Windows loopback. Ctrl+C to stop.', flush=True)
+                server.timeout = 0.5
+                while not server.expired(idle):
+                    server.handle_request()
+                    server.close_if_idle()
+            finally:
+                path.unlink(missing_ok=True)
+            record('exit idle_timeout' if server.idle_expired else 'exit stop')
 
 
 def sdk_available():
@@ -702,7 +756,14 @@ def build_adapter(src):
         return subprocess.check_output([sys.executable, '-I', str(Path(folder)/'build.py')], timeout=60)
 
 
-def elevate(discard=None, idle=3600):
+class StartupFailure(SystemExit):
+    def __init__(self, reason, hint, **codes):
+        super().__init__(hint)
+        self.details = dict(state='start_failed', authenticated=False, can_submit=False,
+                            reason=reason, hint=hint, **codes)
+
+
+def elevate(discard=None, idle=0):
     # Bind the elevated process to exactly the reviewed bytes at launch.
     source = Path(__file__).resolve()
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -733,8 +794,16 @@ def elevate(discard=None, idle=3600):
     shell = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteW
     shell.argtypes = [ctypes.c_void_p] + [ctypes.c_wchar_p]*4 + [ctypes.c_int]
     shell.restype = ctypes.c_ssize_t
-    if shell(None, 'runas', str(exe), params, str(exe.parent), 0) <= 32:
-        raise SystemExit('Windows approval declined or launch failed. No retry.')
+    ctypes.set_last_error(0)
+    result = shell(None, 'runas', str(exe), params, str(exe.parent), 0)
+    if result <= 32:
+        error = ctypes.get_last_error()
+        codes = dict(shell_code=result, winerror=error or None)
+        if error == 1223:
+            raise StartupFailure('elevation_cancelled', 'Windows reported cancellation during elevation. Stop. Do not retry or bypass UAC.', **codes)
+        if error == 5 or result == 5:
+            raise StartupFailure('access_denied', 'Windows denied access. Stop. Do not retry or bypass UAC.', **codes)
+        raise StartupFailure('launch_failed', 'Check Windows Python and launcher access. Do not retry or bypass UAC.', **codes)
 
 
 def check_session_file(path):
@@ -769,7 +838,7 @@ def available_port():
             raise SystemExit('Port 47826 unavailable. Check for startup or another listener. No launch.') from None
 
 
-def start(path, discard=None, idle=3600):
+def start(path, discard=None, idle=0):
     with startup_lock(path):
         key = None
         if path.exists():
@@ -802,7 +871,7 @@ def start(path, discard=None, idle=3600):
             except (ValueError, OSError, EOFError):
                 raise SystemExit('Startup authentication failed. Check status and port 47826.') from None
             time.sleep(0.1)
-        raise SystemExit('Startup unconfirmed. Check status and port 47826 before retrying.')
+        raise StartupFailure('startup_unconfirmed', 'Check status once without relaunching. If unresolved, inspect port 47826 and outstanding work.')
 
 
 def read_task(stream):
@@ -817,12 +886,13 @@ def main():
     parser.add_argument('action', choices=['start', 'stop', 'queue', 'background', 'serve', 'status', 'prepare', 'wait', 'list', 'run', 'submit', 'result', 'restore'])
     parser.add_argument('name', nargs='?')
     parser.add_argument('--stdin', action='store_true')
-    parser.add_argument('--idle-seconds', type=int, default=3600)
+    parser.add_argument('--idle-seconds', type=int, default=0,
+                        help='0 keeps the server running (default), 60-86400 enables idle expiry')
     parser.add_argument('--adapter', help=argparse.SUPPRESS)
     parser.add_argument('--discard', help='Clear only an explicitly identified unsent ticket at startup')
     args = parser.parse_args()
-    if not 60 <= args.idle_seconds <= 86400:
-        parser.error('Idle timeout must be between 60 and 86400 seconds')
+    if args.idle_seconds and not 60 <= args.idle_seconds <= 86400:
+        parser.error('Idle timeout must be 0 or between 60 and 86400 seconds')
     if args.stdin:
         if args.action != 'submit' or args.name is not None:
             parser.error('Use submit --stdin without a positional task')
@@ -857,13 +927,18 @@ def client(path, args):
     probe = args.action in ('status', 'list')
     startup = None
     if args.action == 'start':
-        startup = start(path, args.discard, args.idle_seconds)
+        try:
+            startup = start(path, args.discard, args.idle_seconds)
+        except StartupFailure as failure:
+            print(json.dumps(failure.details))
+            return 1
         args.action = 'status'
     if args.action == 'stop' and not path.exists():
         print(json.dumps(dict(state='already_stopped')))
         return
     if probe and not path.exists():
-        print(json.dumps(dict(state='offline', authenticated=False, hint='No session key. Before submission only, run start once if permitted.')))
+        print(json.dumps(dict(state='offline', authenticated=False, can_submit=False,
+                              reason='missing_session_key', hint='No session key. Before submission only, run start once if permitted and not already attempted. Never retry or bypass denial or cancellation.')))
         return 2
     key = path.read_bytes()
     if len(key) != 32:
@@ -875,7 +950,8 @@ def client(path, args):
     except ConnectionRefusedError:
         if not probe:
             raise
-        print(json.dumps(dict(state='offline', authenticated=False, hint='Connection refused. Before submission only, run start once if permitted.')))
+        print(json.dumps(dict(state='offline', authenticated=False, can_submit=False,
+                              reason='connection_refused', hint='Connection refused. Before submission only, run start once if permitted and not already attempted. Never retry or bypass denial or cancellation.')))
         return 2
     response['authenticated'] = True
     if args.action in ('status', 'prepare', 'wait') and 'reason' not in response:

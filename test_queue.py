@@ -197,11 +197,20 @@ class QueueTests(unittest.TestCase):
             self.server.close_if_idle()
         close.assert_not_called()
 
+    def test_no_idle_limit_until_stop(self):
+        self.server.last_activity -= 7 * 86400
+        self.assertFalse(self.server.expired(0))
+        self.assertTrue(self.call('queue')['accepting'])
+        self.assertEqual(self.call('stop')['state'], 'stopping')
+        self.assertTrue(self.server.expired(0))
+        self.assertFalse(self.server.idle_expired)
+
     def test_observers_do_not_prevent_idle_shutdown(self):
         self.server.last_activity -= 400
         for cmd in ('status','queue','list'):
             self.call(cmd)
         self.assertTrue(self.server.expired(180))
+        self.assertTrue(self.server.idle_expired)
 
 
 if __name__ == '__main__':

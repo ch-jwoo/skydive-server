@@ -10,6 +10,8 @@ Check status from this skill directory.
 
 Replace `status` with the command you need.
 
+An offline probe cannot explain an earlier launch failure. Never repeat an attempted start for the same task. Report the original `start_failed` reason and hint. Stop on `elevation_cancelled` or `access_denied` without switching tools. For `startup_unconfirmed`, only recheck status once.
+
 1. Before any submission, if `status` or `list` reports `state=offline` (missing session key or connection refused, including WinError 10061), run `start` once before switching tools if permitted. Use the same command above with `start` in place of `status`. Only the user may approve Windows UAC. Never retry or bypass denial or cancellation.
 2. Check the status returned by `start`. Never start for busy, timeout, authentication or permission errors. If startup is unconfirmed, recheck `status` once without relaunching. Stop on unresolved authentication errors. Check outstanding work before submitting after a stale session.
 3. `authenticated` confirms the broker connection. `ui_access` describes the app's UIAccess token. `accepting` describes queue capacity. Use `can_submit` for immediate readiness. If ready, running with queue space, or temporarily missing the composer in guarded mode with no draft or pending work, send `submit "TASK"` once. Wait for the result and verify the outcome. The broker can reopen Skydive and expand Control computer before sending.
