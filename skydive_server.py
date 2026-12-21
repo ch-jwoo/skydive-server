@@ -844,6 +844,47 @@ print(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
 """
 
 
+BACKGROUND_LOADER = (
+    "import hashlib,os,pathlib,sys;"
+    "p=pathlib.Path(sys.argv[1]);"
+    "b=p.read_bytes();"
+    "hashlib.sha256(b).hexdigest()==sys.argv[2] or sys.exit(3);"
+    "os.path.samefile(os.environ['LOCALAPPDATA'],sys.argv[3]) or sys.exit(4);"
+    "ns={'__name__':'skydive_background','__file__':str(p)};"
+    "exec(compile(b,str(p),'exec'),ns);ns['launch_background']()"
+)
+
+def job_state():
+    member = ctypes.c_int()
+    if ctypes.windll.kernel32.IsProcessInJob(ctypes.c_void_p(-1), None, ctypes.byref(member)):
+        return 'yes' if member.value else 'no'
+    return 'unknown'
+
+
+def launch_background():
+    # Called only by the verified -I -S loader. Reuse the original digest and
+    # profile checks in the child. A marker prevents recursion with nested jobs.
+    global launch_mode
+    if sys.argv[4] == 'detached':
+        launch_mode = 'detached'
+    elif job_state() != 'no':
+        command = [sys.executable, '-I', '-S', '-c', BACKGROUND_LOADER,
+                   *sys.argv[1:4], 'detached', *sys.argv[5:]]
+        try:
+            subprocess.Popen(command, creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB |
+                             subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            launch_mode = f'fallback_{exc.winerror or 0}'
+        else:
+            return
+    sys.argv = [sys.argv[1], 'background', *sys.argv[5:]]
+    main()
+
+
+launch_mode = 'direct'
+
+
 def watch_exit(log):
     import _winapi
     process = _winapi.GetCurrentProcess()
@@ -879,6 +920,7 @@ def lifecycle_log(path, idle, *, watch=False):
         record(f'start pid={os.getpid()} idle_seconds={idle}')
         if watch and log is not None and os.name == 'nt':
             try:
+                record(f'launch={launch_mode} in_job={job_state()}')
                 watcher = watch_exit(log)
                 record(f'watcher pid={watcher.pid}')
             except (OSError, ValueError) as exc:
@@ -933,13 +975,14 @@ def sdk_available():
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
-    'Client.cs': '2c345433fbcab7cc42e5df2dbdd957693e78c62ede428744258e7180e14f4d79',
+    'Client.cs': '25f7512a6e33c5faa90644a83036ab4918fafdaa8b7b02601f749c81fbe54002',
     'Dispatch.cs': '3685c624fdada880b78b888b29942449b8ba149a189200c381be813ce06d4547',
     'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
+    'Focus.cs': '184f32e6dc15703717fe5cf5b293c8d93dc72d0d0126952e85eb79e6eace5638',
     'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
     'TaskStore.cs': 'c9346a193ce316484dceda7b3760dd97ceaca6b880d807a508fcdc83ba16cb3b',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
-    'build.py': '458778d75bf56e5288df8ba3636b6a2477a7433ffbce5b1b4fd29df13ceee584',
+    'build.py': '68d3bc85aaf7f9d35eab403e65e6e4289446ea8ecbac87f4af6a572ab60de877',
 }
 
 
@@ -969,15 +1012,6 @@ def elevate(discard=None, idle=0, activity=(180, 5)):
     # Bind the elevated process to exactly the reviewed bytes at launch.
     source = Path(__file__).resolve()
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    loader = (
-        "import hashlib,os,pathlib,sys;"
-        "p=pathlib.Path(sys.argv[1]);"
-        "b=p.read_bytes();"
-        "hashlib.sha256(b).hexdigest()==sys.argv[2] or sys.exit(3);"
-        "os.path.samefile(os.environ['LOCALAPPDATA'],sys.argv[3]) or sys.exit(4);"
-        "sys.argv=[str(p),'background',*sys.argv[4:]];"
-        "exec(compile(b,str(p),'exec'),{'__name__':'__main__','__file__':str(p)})"
-    )
     exe = Path(sys._base_executable).resolve()
     options = ['--idle-seconds', str(idle), '--activity-timeout', str(activity[0]),
                '--activity-check-interval', str(activity[1])]
@@ -992,8 +1026,8 @@ def elevate(discard=None, idle=0, activity=(180, 5)):
             options.extend(['--discard', discard])
     elif discard:
         raise SystemExit('Adapter unavailable. Existing draft preserved.')
-    params = subprocess.list2cmdline(['-I', '-S', '-c', loader, str(source), digest,
-                                     os.environ['LOCALAPPDATA'], *options])
+    params = subprocess.list2cmdline(['-I', '-S', '-c', BACKGROUND_LOADER, str(source), digest,
+                                     os.environ['LOCALAPPDATA'], 'initial', *options])
     shell = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteW
     shell.argtypes = [ctypes.c_void_p] + [ctypes.c_wchar_p]*4 + [ctypes.c_int]
     shell.restype = ctypes.c_ssize_t

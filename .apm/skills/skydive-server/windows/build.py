@@ -22,7 +22,7 @@ def build():
         run(csc, '/nologo', '/optimize+', '/platform:x64', '/codepage:65001', '/target:exe',
             '/out:dispatch.exe', '/link:UIANative.dll', '/r:System.Security.dll',
             '/r:System.Web.Extensions.dll', *(src/(n+'.cs') for n in
-               ('Activity','Client','Dispatch','Draft','Native','Ticket','TaskStore')))
+               ('Activity','Client','Dispatch','Draft','Focus','Native','Ticket','TaskStore')))
         exe = folder/'dispatch.exe'
         digest = hashlib.sha256(exe.read_bytes()).hexdigest()
         target = cache/(digest+'.exe')

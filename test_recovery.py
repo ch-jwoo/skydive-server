@@ -58,6 +58,27 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in self.ui.call_args_list],
                          ['inspect', 'activate', 'inspect', 'expand', 'prepare', 'submit', 'finish'])
 
+    def test_collapsed_no_focus_never_resubmits(self):
+        self.cli.side_effect = [dict(IDLE, composer=False), IDLE]
+        self.ui.side_effect = ['panel_collapsed', 'expanded',
+                               'ZK123456 aGVsbG8gZXhhY3Q=', 'no_focus']
+        result = self.session.handle('submit hello')
+        self.assertEqual(result['state'], 'not_sent')
+        self.assertEqual(result['reason'], 'no_focus')
+        self.assertIs(result['submitted'], False)
+        self.assertIsNone(self.session.pending)
+        self.assertEqual([c.args[1] for c in self.ui.call_args_list],
+                         ['inspect', 'expand', 'prepare', 'submit'])
+
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows .NET Framework compiler')
+    def test_focus_recovery(self):
+        base = Path(__file__).resolve().parent
+        csc = Path(s.os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        with TemporaryDirectory() as tmp:
+            s.subprocess.run([csc, '/nologo', '/out:focus.exe', base/'FocusTests.cs',
+                              base/'windows/Focus.cs'], cwd=tmp, check=True)
+            s.subprocess.run([Path(tmp)/'focus.exe'], cwd=tmp, check=True)
+
     def test_wait_observes_prepare_opens(self):
         for mode in ('wait', 'prepare'):
             self.ui.reset_mock()

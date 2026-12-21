@@ -311,6 +311,32 @@ with s.lifecycle_log(s.Path(sys.argv[1]), 0, watch=True) as record:
                 self.assertTrue(content.rstrip().endswith(
                     f'process_exit code={code} hex=0x{code:08X}'), content)
 
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows job isolation')
+    def test_background_launch(self):
+        for marker, denied in [('initial', False), ('initial', True), ('detached', False)]:
+            argv = ['-c', 'server', 'digest', 'profile', marker, '--idle-seconds', '60']
+            with patch.object(s.sys, 'argv', argv), patch.object(s, 'job_state', return_value='yes'), \
+                    patch.object(s, 'launch_mode', 'direct'), patch.object(s, 'main') as main, \
+                    patch.object(s.subprocess, 'Popen') as spawn:
+                if denied:
+                    spawn.side_effect = s.ctypes.WinError(5)
+                s.launch_background()
+                if marker == 'initial':
+                    spawn.assert_called_once()
+                    self.assertEqual(spawn.call_args.args[0][4:], [
+                        s.BACKGROUND_LOADER, 'server', 'digest', 'profile', 'detached',
+                        '--idle-seconds', '60'])
+                    self.assertTrue(spawn.call_args.kwargs['creationflags'] &
+                                    s.subprocess.CREATE_BREAKAWAY_FROM_JOB)
+                    if not denied:
+                        main.assert_not_called()
+                        continue
+                    self.assertEqual(s.launch_mode, 'fallback_5')
+                else:
+                    spawn.assert_not_called()
+                main.assert_called_once()
+                self.assertEqual(s.sys.argv, ['server', 'background', '--idle-seconds', '60'])
+
     def test_log_retention(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -219,11 +219,9 @@ internal sealed class Client {
             if(!Same(s,stable,original)) return "draft_changed";
             draft.Save(original);
         }
-        s.Field.SetFocus();
-        Thread.Sleep(240);
-        var focused=Read();
-        if(!Same(s,focused,original) || !Focused(focused) ||
-           (original=="" && !focused.Ready)) return "no_focus";
+        var focused=Focus.Acquire(s, t=>t.Field.SetFocus(), Read,
+            t=>Same(s,t,original) && (original!="" || t.Ready), Focused, Thread.Sleep);
+        if(focused==null) return "no_focus";
         focused.Value.SetValue(text);
         // Submit returns false only before a successful key-down. Wait for a
         // stable editor and released modifiers, never post a second key-down.
