@@ -62,7 +62,7 @@ class Tests(unittest.TestCase):
     def test_status_identifies_pinned_adapter(self):
         session = s.Session({}, s.Dispatch(s.ADAPTER_SHA256, self.fake))
         status = session.handle('status')
-        self.assertEqual(status['server_version'], '1.3.0')
+        self.assertEqual(status['server_version'], '1.3.1')
         self.assertEqual(status['adapter_version'], s.ADAPTER_VERSION)
         session.invoke.digest = 'local-build'
         self.assertNotIn('adapter_version', session.handle('status'))

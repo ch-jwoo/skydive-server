@@ -23,7 +23,11 @@ internal static class Dispatch {
         if(Native.UIAccess(pid)!=true) return "access_denied";
         if(!Native.HasDesktop()) return "desktop_locked";
         var s=new Client(pid).Read();
-        if(action=="inspect" || s.HasDraft) return s.HasDraft?"draft_present":s.Diagnosis;
+        // SavedDraft may be visible before the editor. Only an unambiguous idle
+        // expand button may be invoked in that case. Never edit from Panel.
+        if(s.HasDraft && !(s.State=="idle" && s.Diagnosis=="panel_collapsed"))
+            return "draft_present";
+        if(action=="inspect") return s.Diagnosis;
         if(action=="activate" && s.Diagnosis=="taskbar_only") {
             uint activated;
             try {

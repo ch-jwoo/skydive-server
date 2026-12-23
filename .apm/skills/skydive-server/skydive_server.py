@@ -449,6 +449,9 @@ def diagnosis(status, guarded):
     if ready(status, guarded):
         return 'ready'
     if status.get('draft') is True:
+        if (guarded and state == 'idle' and status.get('ui_access') is True
+                and status.get('composer') is False):
+            return 'inspect'
         return 'draft_present'
     if status.get('draft') is not False:
         return 'inspection_failed'
@@ -510,7 +513,7 @@ class Session:
             return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
         if command in ('status', 'prepare', 'wait'):
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
-            result = dict(self.preflight(command, check), elevated=admin, server_version='1.3.0')
+            result = dict(self.preflight(command, check), elevated=admin, server_version='1.3.1')
             if self.guarded and self.invoke.digest == ADAPTER_SHA256:
                 result['adapter_version'] = ADAPTER_VERSION
             return result
@@ -994,7 +997,7 @@ def adapter_checks():
 INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
     'Client.cs': '25f7512a6e33c5faa90644a83036ab4918fafdaa8b7b02601f749c81fbe54002',
-    'Dispatch.cs': '6b1dbee6b56eb2d69cf71aff9ec8e55e5222329724be7dfe2bb8ef651283935a',
+    'Dispatch.cs': '716151a9c4c6e4abd9c129139116c1746d4ddca51448fb292c263ae1922f49d2',
     'Draft.cs': 'a1fb1521c836d956d0b83617457dff6a575f03753bd882e768c708c3a9971fa6',
     'Focus.cs': '184f32e6dc15703717fe5cf5b293c8d93dc72d0d0126952e85eb79e6eace5638',
     'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
@@ -1036,9 +1039,9 @@ class StartupFailure(SystemExit):
 
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
-ADAPTER_VERSION = '1.1.0'
-PACKAGE_SHA256 = 'cb9f23f1f254795af426ef832883c8c24295ae1190bec8f150a21cbcb347dd10'
-ADAPTER_SHA256 = '85b3ba0ecb256b30ee94e2ca9d8eb5559f4e648b490fe9b6aa2acb53c031dd30'
+ADAPTER_VERSION = '1.1.1'
+PACKAGE_SHA256 = None
+ADAPTER_SHA256 = None
 MAX_PACKAGE = 8 * 1024 * 1024
 
 

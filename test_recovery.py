@@ -121,9 +121,20 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result['state'], 'disconnected')
         self.ui.assert_called_once_with('digest','inspect','-')
 
+    def test_saved_draft_on_collapsed_panel(self):
+        collapsed = dict(IDLE, composer=False, draft=True, ready=False)
+        self.cli.side_effect = [collapsed, collapsed, dict(IDLE, draft=True, ready=False)]
+        self.ui.side_effect = ['panel_collapsed', 'panel_collapsed', 'expanded']
+        self.assertEqual(self.session.handle('status')['reason'], 'panel_collapsed')
+        self.assertEqual(self.ui.call_count, 1)
+        self.assertTrue(self.session.handle('prepare')['can_submit'])
+        self.assertEqual([c.args[1] for c in self.ui.call_args_list], ['inspect', 'inspect', 'expand'])
+        self.assertEqual(s.diagnosis(collapsed, False), 'draft_present')
+        self.assertEqual(s.diagnosis(dict(collapsed, state='active'), True), 'busy')
+
     def test_revealed_draft_is_replaced_once(self):
-        self.cli.side_effect = [UNKNOWN, dict(IDLE, draft=True, ready=False),
-                                dict(id='ZK123456', state='result', request_matched=True)]
+        self.cli.side_effect = [dict(IDLE, composer=False, draft=True, ready=False),
+                                dict(IDLE, draft=True, ready=False), dict(id='ZK123456', state='result', request_matched=True)]
         self.ui.side_effect = ['panel_collapsed', 'expanded', 'ZK123456 aGVsbG8gZXhhY3Q=',
                                'posted', 'discarded']
         result = self.session.handle('submit hello')
