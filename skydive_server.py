@@ -340,6 +340,17 @@ def adapter(digest, action, ticket, text=''):
     return proc.stdout.decode('ascii').strip()
 
 
+# Fixed diagnostics only. No editor values, lengths or hashes cross the adapter boundary.
+EDITOR_REFUSALS = {
+    'editor_busy': '전송 전에 작업이 시작되어 중단했습니다.',
+    'editor_collapsed': '전송 전에 패널이 접혔습니다. 초안 변경 여부는 확인되지 않았습니다.',
+    'editor_unavailable': '전송 전에 입력창을 확인할 수 없었습니다.',
+    'editor_replaced': '전송 전에 창 또는 입력 요소가 교체되었습니다.',
+    'draft_text_changed': '같은 입력창의 텍스트가 변경되어 전송하지 않았습니다.',
+    'draft_changed': '이전 어댑터에서 입력창 또는 텍스트 변경을 감지했습니다.',
+}
+
+
 class Dispatch:
     def __init__(self, digest, invoke=cli, ui=adapter):
         self.digest, self.invoke, self.ui = digest, invoke, ui
@@ -357,9 +368,10 @@ class Dispatch:
         try:
             stage = self.ui(self.digest, 'probe' if action == 'probe' else 'submit', ticket, text)
             if stage != 'posted':
-                if stage in ('not_ready', 'not_empty', 'no_focus', 'not_sent_cleared',
-                             'not_sent_preserved', 'unavailable', 'mismatch', 'draft_changed',
-                             'not_sent_restored', 'not_sent_restore_pending'):
+                if stage in EDITOR_REFUSALS or stage in (
+                        'not_ready', 'not_empty', 'no_focus', 'not_sent_cleared',
+                        'not_sent_preserved', 'unavailable', 'mismatch',
+                        'not_sent_restored', 'not_sent_restore_pending'):
                     return dict(state='not_sent', id=ticket, reason=stage)
                 return dict(state='unconfirmed', id=ticket, reason=stage)
             result = self.invoke('result', ticket)
@@ -513,7 +525,7 @@ class Session:
             return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
         if command in ('status', 'prepare', 'wait'):
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
-            result = dict(self.preflight(command, check), elevated=admin, server_version='1.3.1')
+            result = dict(self.preflight(command, check), elevated=admin, server_version='1.3.2')
             if self.guarded and self.invoke.digest == ADAPTER_SHA256:
                 result['adapter_version'] = ADAPTER_VERSION
             return result
@@ -570,7 +582,7 @@ class Session:
                     'not_ready': '전송 직전 화면이 바뀌었습니다. status로 다시 확인하세요.',
                     'not_empty': '입력창 상태가 바뀌었습니다. 기존 입력을 확인하세요.',
                     'no_focus': '입력창 포커스를 확인하지 못했습니다. Skydive 창을 확인하세요.',
-                    'draft_changed': HINTS['draft_present'],
+                    **EDITOR_REFUSALS,
                     'not_sent_restore_pending': '초안 복원이 보류됐습니다. 티켓과 현재 입력을 확인한 뒤 restore ID를 사용하세요.',
                 }.get(result.get('reason'), '전송하지 않았습니다. 티켓과 Skydive 입력창을 확인하세요.')
                 return result
@@ -996,10 +1008,10 @@ def adapter_checks():
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
-    'Client.cs': '25f7512a6e33c5faa90644a83036ab4918fafdaa8b7b02601f749c81fbe54002',
-    'Dispatch.cs': '716151a9c4c6e4abd9c129139116c1746d4ddca51448fb292c263ae1922f49d2',
+    'Client.cs': '32811844986836419c63236e84c1758c03b48b7242731a016929449917cde4b1',
+    'Dispatch.cs': '00f30962d32797ce6cf0fa20edd51771ca9dfb62813b529d8aad204d9692b5d1',
     'Draft.cs': 'a1fb1521c836d956d0b83617457dff6a575f03753bd882e768c708c3a9971fa6',
-    'Focus.cs': '184f32e6dc15703717fe5cf5b293c8d93dc72d0d0126952e85eb79e6eace5638',
+    'Focus.cs': 'dedf451905555c65184c8d3c710ab54bf2808583b98d4228685babea743dc121',
     'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
     'TaskStore.cs': 'c9346a193ce316484dceda7b3760dd97ceaca6b880d807a508fcdc83ba16cb3b',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
@@ -1039,9 +1051,9 @@ class StartupFailure(SystemExit):
 
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
-ADAPTER_VERSION = '1.1.1'
-PACKAGE_SHA256 = '9610feda5d53a5d7c13eed76fc423d117483e3ea9cd15fd6cc54469842b2f383'
-ADAPTER_SHA256 = '2de441552a0c1e8e28d6d57da4956bc50fa3e52c6ca71470698c28f6da70682d'
+ADAPTER_VERSION = '1.1.2'
+PACKAGE_SHA256 = None
+ADAPTER_SHA256 = None
 MAX_PACKAGE = 8 * 1024 * 1024
 
 

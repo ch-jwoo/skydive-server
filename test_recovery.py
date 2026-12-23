@@ -79,6 +79,20 @@ class RecoveryTests(unittest.TestCase):
                               base/'windows/Focus.cs'], cwd=tmp, check=True)
             s.subprocess.run([Path(tmp)/'focus.exe'], cwd=tmp, check=True)
 
+    @unittest.skipUnless(s.os.name == 'nt', 'Windows .NET Framework compiler')
+    def test_isolated_editor_replacement(self):
+        base = Path(__file__).resolve().parent
+        csc = Path(s.os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+        with TemporaryDirectory() as tmp:
+            s.subprocess.run([csc, '/nologo', '/codepage:65001', '/platform:x64',
+                              '/r:System.Security.dll', '/r:System.Web.Extensions.dll',
+                              '/out:editor.exe', base/'EditorTests.cs',
+                              *(base/'windows'/name for name in
+                                ('Client.cs', 'Focus.cs', 'Draft.cs', 'Ticket.cs', 'TaskStore.cs'))],
+                             cwd=tmp, check=True)
+            outcome = s.subprocess.check_output([Path(tmp)/'editor.exe'], cwd=tmp)
+            self.assertEqual(outcome.strip(), b'writes=1 posts=1 old_backup=discarded later_input=preserved')
+
     def test_wait_observes_prepare_opens(self):
         for mode in ('wait', 'prepare'):
             self.ui.reset_mock()
@@ -169,6 +183,22 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(changed['reason'], 'draft_changed')
         self.assertFalse(changed['submitted'])
         self.assertEqual(self.ui.call_count, 6)
+
+    def test_editor_refusals_do_not_retry_or_restore(self):
+        for stage in ('editor_busy', 'editor_collapsed', 'editor_replaced',
+                      'editor_unavailable', 'draft_text_changed', 'draft_changed'):
+            with self.subTest(stage=stage):
+                self.ui.reset_mock()
+                self.cli.side_effect = [dict(IDLE, draft=True, ready=False)]
+                self.ui.side_effect = ['ZK123456 aGVsbG8gZXhhY3Q=', stage]
+                reply = self.session.handle('submit hello')
+                self.assertEqual(reply['state'], 'not_sent')
+                self.assertEqual(reply['reason'], stage)
+                self.assertFalse(reply['submitted'])
+                self.assertEqual(reply['hint'], s.EDITOR_REFUSALS[stage])
+                self.assertNotIn('hello', str(reply))
+                self.assertIsNone(self.session.pending)
+                self.assertEqual([c.args[1] for c in self.ui.call_args_list], ['prepare', 'submit'])
 
     def test_revealed_draft_uncertain_latches_ticket(self):
         self.cli.side_effect = [UNKNOWN, dict(IDLE, draft=True, ready=False)]

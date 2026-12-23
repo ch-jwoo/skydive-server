@@ -121,7 +121,7 @@ internal static class Dispatch {
             if(!Owned(t,text)) return "mismatch";
             if(action=="probe" && !client.SeedIfEmpty(marker)) return "not_ready";
             string stage=client.EnterOnce(text,draft);
-            if(stage!="posted" && draft.Exists)
+            if(Focus.RestoreAfterWrite(stage) && draft.Exists)
                 return client.Restore(draft,t.RequestHash)=="restored"?"not_sent_restored":"not_sent_restore_pending";
             return stage;
         }

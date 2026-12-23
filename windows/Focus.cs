@@ -2,6 +2,23 @@ using System;
 using System.Diagnostics;
 
 internal static class Focus {
+    // Only compare text after proving the same editable control is still present.
+    internal static string Check(string state,bool collapsed,bool editable,bool sameRoot,
+        Func<bool> sameField,Func<string> readValue,string expected) {
+        if(state=="active" || state=="working") return "editor_busy";
+        if(state!="idle") return "editor_unavailable";
+        if(collapsed) return "editor_collapsed";
+        if(!editable) return "editor_unavailable";
+        if(!sameRoot || !sameField()) return "editor_replaced";
+        string current=readValue();
+        if(current==null) return "editor_unavailable";
+        return current==expected ? null : "draft_text_changed";
+    }
+
+    internal static bool RestoreAfterWrite(string stage) {
+        return stage=="not_sent_cleared" || stage=="not_sent_preserved";
+    }
+
     // UIA may expose the editor before the panel finishes opening.
     // Retry focus only. Never write or post a key from this loop.
     internal static T Acquire<T>(T editor, Action<T> request, Func<T> read,

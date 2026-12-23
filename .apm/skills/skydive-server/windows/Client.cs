@@ -204,24 +204,44 @@ internal sealed class Client {
         Thread.Sleep(300);
         return Same(t,Read(),marker);
     }
+    string CheckEditor(Snapshot first,Snapshot next,string expected) {
+        try {
+            return Focus.Check(next.State,next.Diagnosis=="panel_collapsed",Editable(next),
+                first.Root==next.Root,()=>api.CompareElements(first.Field,next.Field)!=0,
+                ()=>next.Value.CurrentValue,expected);
+        } catch(COMException) { return "editor_unavailable"; }
+    }
     internal string EnterOnce(string text,Draft draft) {
         var s=Read();
         if(s.State!="idle") return "not_ready";
         bool hadDraft=s.HasDraft;
-        s=Expand();
+        if(s.Field==null) s=Expand();
         if(!Editable(s)) return "not_empty";
         string original=s.Value.CurrentValue;
         if(original==null || (original=="" && (hadDraft || s.HasDraft))) return "not_empty";
         if(original!="") {
             // Never include draft contents in the submitted text.
             Thread.Sleep(800);
-            var stable=Read();
-            if(!Same(s,stable,original)) return "draft_changed";
-            draft.Save(original);
+            string problem=CheckEditor(s,Read(),original);
+            if(problem!=null) return problem;
         }
-        var focused=Focus.Acquire(s, t=>t.Field.SetFocus(), Read,
-            t=>Same(s,t,original) && (original!="" || t.Ready), Focused, Thread.Sleep);
-        if(focused==null) return "no_focus";
+        string refusal=null;
+        var focused=Focus.Acquire(s, t=>t.Field.SetFocus(), Read, t=>{
+            refusal=CheckEditor(s,t,original);
+            return refusal==null && (original!="" || t.Ready);
+        }, Focused, Thread.Sleep);
+        if(focused==null) return refusal ?? "no_focus";
+        if(original!="") {
+            draft.Save(original);
+            // Disk and DPAPI work can outlast the current focus. Never restore
+            // over an edit made before our first write, including an empty field.
+            focused=Read();
+            refusal=CheckEditor(s,focused,original);
+            if(refusal!=null || !Focused(focused)) {
+                draft.Confirm(original);
+                return refusal ?? "no_focus";
+            }
+        }
         focused.Value.SetValue(text);
         // Submit returns false only before a successful key-down. Wait for a
         // stable editor and released modifiers, never post a second key-down.
