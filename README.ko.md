@@ -37,13 +37,13 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## 보호 어댑터 최초 설치
 
-서버 1.3.2는 [Windows CI 실행 51393365389](https://github.com/ch-jwoo/skydive-server/actions/runs/51393365389)에서 검토한 어댑터 1.1.2(프로토콜 2)을 사용합니다. 승인된 배포본이나 CI 아티팩트 안의 `skydive-adapter-1.1.2-win-x64-net48.zip`을 그대로 저장합니다. 실행기는 ZIP과 실행 파일을 각각 소스에 고정한 해시와 대조합니다.
+서버 1.4.0은 [Windows CI 실행 51397813657](https://github.com/ch-jwoo/skydive-server/actions/runs/51397813657)에서 검토한 어댑터 1.2.0(프로토콜 2)을 사용합니다. 승인된 배포본이나 CI 아티팩트 안의 `skydive-adapter-1.2.0-win-x64-net48.zip`을 그대로 저장합니다. 실행기는 ZIP과 실행 파일을 각각 소스에 고정한 해시와 대조합니다.
 
 Windows PowerShell에서 검토한 스킬 폴더로 이동해 먼저 `status`를 확인합니다. 오프라인이고 기존 작업과 앞선 시작 시도가 없을 때 다음 명령으로 설치와 시작을 한 번에 처리합니다. Windows UAC는 사용자가 직접 승인합니다.
 
 ```powershell
 $py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.2-win-x64-net48.zip'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.2.0-win-x64-net48.zip'
 & $py -I ./skydive_server.py start --install-from $zip
 ```
 
@@ -143,7 +143,8 @@ sh ./wsl-client.sh submit 'Return exactly SKY-EXAMPLE. Do not open or change any
 
 일반 `start`는 설치한 어댑터를 관리자 승인 전과 서버 실행 시 확인하고, 호출할 때마다 SHA-256을 대조합니다. 보호 기능이 없는 기존 CLI 방식은 별도 전경 실행인 `serve`에서 사용합니다. `start`가 이 방식으로 자동 전환하지 않습니다.
 
-- 검증한 Windows 어댑터가 표준 입력으로 받은 문장으로 CLI 호환 티켓을 만들고 공식 앱, 편집 가능한 입력창, 포커스와 요청 해시를 확인합니다. 입력 후 잠시 포커스를 기다리고 해당 앱에 Enter 키다운이 전달되면 다시 누르지 않습니다. 같은 티켓으로 CLI result를 조회합니다.
+- 준비된 입력창의 `submission_mode=invoke`는 같은 창에서 전송 버튼 하나를 확인했다는 뜻입니다. 키보드 포커스를 요청하지 않고 UI 자동화로 값을 넣고 버튼을 한 번 호출합니다. 앱 자체가 포커스를 바꿀 수 있습니다. 호출 결과가 불명확하면 Enter를 추가로 보내지 않고 원래 티켓만 조회합니다.
+- `submission_mode=idle_focus`이면 포커스를 확인한 뒤 해당 앱에만 Enter를 전달합니다. 앱 열기, 패널 펼치기, 포커스가 필요한 제출은 각각 최대 10초 동안 3초 연속 입력이 없는 시점을 기다립니다. `user_active`가 반환되면 자동 재시도하지 않습니다. 값을 넣은 후 입력이 재개되면 현재 입력을 보존하고 티켓을 확인하세요. 전송 후 새 입력이 없고 Skydive가 여전히 전경에 있으며 원래 창이 유효할 때만 포커스 복귀를 시도합니다. Windows가 이를 허용하지 않을 수 있습니다.
 - 전송하지 못한 것이 확실하면 동일한 입력창에서 요청 전체 해시를 두 번 대조해 자기 초안만 지웁니다. 기본 제출 성공 후에는 입력창을 다시 수정하지 않습니다. 다른 초안이나 수정된 내용은 보존합니다. 전송이 불확실하면 잠금을 유지하고 result ID로만 조회합니다. not_sent는 전송 전 실패입니다.
 - 이전 서버의 미전송 초안 복구가 필요한 경우에만 시작할 때 --discard ID로 해당 티켓을 명시합니다. 같은 프로필에서 제출 기록이 없고 전체 문장이 일치해야 비웁니다. 키를 전역으로 보내거나 입력창을 무조건 지우지 않습니다.
 - windows/Native.cs, TaskStore.cs, Ticket.cs 및 수정한 Client.cs는 Wangnov/skydive-cli v0.3.0 커밋 e05e76bd8ad1e4aeedc973cbb2748b1545a4ad5f의 MIT 라이선스 코드입니다. windows/LICENSE.Wangnov를 함께 배포합니다. 원본 CLI의 티켓과 저장소 형식에 의존하므로 버전 변경 시 검증합니다.

@@ -46,13 +46,13 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## Install the guarded adapter once
 
-Server 1.3.2 pins adapter 1.1.2 (protocol 2) from [Windows CI run 51393365389](https://github.com/ch-jwoo/skydive-server/actions/runs/51393365389). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.1.2-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
+Server 1.4.0 pins adapter 1.2.0 (protocol 2) from [Windows CI run 51397813657](https://github.com/ch-jwoo/skydive-server/actions/runs/51397813657). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.2.0-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
 
 From the reviewed Windows skill directory in PowerShell, check `status` first. If offline, with no outstanding work or previous launch attempt, install and start in one command. Approve UAC yourself.
 
 ```powershell
 $py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.2-win-x64-net48.zip'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.2.0-win-x64-net48.zip'
 & $py -I ./skydive_server.py start --install-from $zip
 ```
 
@@ -81,6 +81,10 @@ Both skill paths should appear. Installation leaves the server stopped if offlin
 ## Connection and UI recovery
 
 Use `status`, `start` once only if offline, then `submit "TASK"` once. `authenticated` confirms the broker connection, `ui_access` reports the app's Windows UIAccess token, `composer` reports editor detection, and `accepting` describes queue admission. Use `can_submit` for immediate readiness. The upstream CLI can report `ready=true` with a collapsed panel.
+
+On a ready guarded editor, `submission_mode=invoke` means the adapter found a unique UI Automation send button in the same window. It uses SetValue and invokes that button once without requesting keyboard focus. The application itself may still change focus. If invocation is uncertain, check only the ticket. Never send Enter as a retry.
+
+With `submission_mode=idle_focus` the editor needs a foreground check and targeted Enter. Opening the app, expanding its panel and focus-based dispatch each wait up to ten seconds for three seconds without input. `user_active` stops the attempt before sending. If input resumes after writing, preserve the editor and check the ticket. Focus return after dispatch is best effort and requires the original window, no intervening input and Skydive still in front. Windows may refuse it. The idle check samples only input timing and held modifiers or mouse buttons.
 
 Guarded submission rechecks transient UI failures before creating a ticket. It can activate the official app when only its taskbar window remains and invoke an identified panel button, each at most once. Read `reason` and the Korean `hint` on failure. An unrecognized editor suggests a possible UI change. Avoid guessing controls or clearing drafts.
 

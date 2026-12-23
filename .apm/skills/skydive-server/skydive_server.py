@@ -1070,8 +1070,8 @@ class StartupFailure(SystemExit):
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
 ADAPTER_VERSION = '1.2.0'
-PACKAGE_SHA256 = None
-ADAPTER_SHA256 = None
+PACKAGE_SHA256 = '635854911472dcf277b5ffc6afd95653f18620546f4ac64d4293941e625687a7'
+ADAPTER_SHA256 = '878f52540820aa81d02676af2755ace1d3f2876c155467b2246fe19145b50216'
 MAX_PACKAGE = 8 * 1024 * 1024
 
 
