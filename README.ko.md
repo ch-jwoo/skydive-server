@@ -33,7 +33,35 @@ apm install -g "$PWD" --target codex,claude
 ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKILL.md
 ```
 
-두 파일 경로가 출력되면 새 Codex 또는 Claude Code 세션에서 “Skydive로 현재 창 제목만 한 번 확인해 줘”처럼 요청합니다. 실제 요청은 계정 사용량을 소모할 수 있습니다. 설치 자체는 서버를 시작하지 않습니다. 수동 확인은 Windows에서 `python -I ./skydive_server.py status`, WSL에서 `sh ./wsl-client.sh status`를 사용합니다. 꺼져 있으면 `status` 대신 `start`를 실행하고 Windows UAC를 직접 승인합니다.
+두 파일 경로가 출력되면 소스 스킬 설치가 끝납니다.
+
+## 보호 어댑터 최초 설치
+
+소스 스킬에는 실행 파일이 없습니다. 설치한 스킬과 일치하는 승인된 릴리스의 `skydive-adapter-1.0.0-win-x64-net48.zip`을 로컬에 저장하고 압축은 그대로 둡니다. **현재 개발본은 검토된 바이너리 해시가 없어** `adapter_unpinned`로 중단합니다. 다운로드한 파일의 값을 임의로 신뢰 목록에 넣지 마세요.
+
+Windows PowerShell에서 검토한 스킬 폴더로 이동해 먼저 `status`를 확인합니다. 오프라인이고 기존 작업과 앞선 시작 시도가 없을 때 다음 명령으로 설치와 시작을 한 번에 처리합니다. Windows UAC는 사용자가 직접 승인합니다.
+
+```powershell
+$py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.0.0-win-x64-net48.zip'
+& $py -I ./skydive_server.py start --install-from $zip
+```
+
+설치나 복구만 하려면 대신 `& $py -I ./skydive_server.py install-adapter --install-from $zip`을 실행합니다. 서버를 시작하거나 종료하지 않습니다. ZIP 전체와 매니페스트, 실행 파일을 검증한 뒤 `%LOCALAPPDATA%/skydive-server/<sha256>.exe`에 원자적으로 저장합니다. 같은 내용이면 교체하지 않습니다. 기존 세션이 있으면 `start`는 설치 전에 해당 세션을 재사용합니다. 종료가 필요하면 먼저 `status`와 `list`로 작업과 초안을 확인하고 사용자와 협의하세요.
+
+다음 오프라인 시작부터 같은 Windows 계정의 Windows와 WSL에서 `start`만 사용합니다. 동기화와 시작 중 어댑터를 다운로드하지 않습니다. `authenticated=true`, `guarded=true`를 확인한 뒤 `can_submit`을 별도로 확인합니다. 시작 시 `adapter_missing`이나 `adapter_invalid`이면 캐시를 점검하고 일치하는 검토된 ZIP으로만 복구합니다. `package_invalid`나 `adapter_incompatible`이면 릴리스와 Windows x64, .NET Framework 4.8 런타임을 확인합니다. 일반 사용자는 SDK가 필요 없습니다. 거부나 취소 시 중단합니다.
+
+### 개발자와 릴리스 담당자
+
+신뢰하는 로컬 소스에서 `start --build-local`을 명시한 경우에만 해당 실행을 위해 검증한 소스를 빌드합니다. .NET Framework 4.8 SDK의 x64 TlbImp와 Framework64 C# 컴파일러가 필요합니다. 로컬 빌드는 릴리스 고정 해시를 변경하지 않습니다.
+
+1. 소스, 어댑터 버전과 프로토콜, 고정 입력을 검토한 커밋에서 checks 워크플로를 수동 실행합니다. Windows의 `python -B release_adapter.py` 빌드가 성공해야 합니다. 커밋별 CI 아티팩트 안의 ZIP이 검토 후보입니다. 자동 게시는 없습니다.
+2. 실행 기록과 커밋, 컴파일 환경, 매니페스트, 라이선스, 바이너리와 두 SHA-256을 독립적으로 검토합니다. 해당 ZIP과 실행 파일의 해시를 `skydive_server.py`의 `PACKAGE_SHA256`, `ADAPTER_SHA256`에 고정합니다. `python -B test_package.py --refresh`와 `python -B -m unittest discover`를 실행하고 SDK 없는 Windows x64에서 설치를 검증합니다. 재빌드 결과가 달라질 수 있으므로 승인한 소스와 함께 검토한 ZIP 원본만 게시합니다.
+3. agent-global-config의 고정 커밋과 파일 해시는 최종 소스를 별도 검토한 뒤 갱신합니다. APM과 일반 동기화에 바이너리나 다운로드를 추가하지 않습니다.
+
+## 사용 확인
+
+새 Codex 또는 Claude Code 세션에서 “Skydive로 현재 창 제목만 한 번 확인해 줘”처럼 요청합니다. 실제 요청은 계정 사용량을 소모할 수 있습니다. 설치 자체는 서버를 시작하지 않습니다. 수동 확인은 Windows에서 `python -I ./skydive_server.py status`, WSL에서 `sh ./wsl-client.sh status`를 사용합니다. 꺼져 있으면 `status` 대신 `start`를 실행하고 Windows UAC를 직접 승인합니다.
 
 ### [스킬 원문](.apm/skills/skydive-server/SKILL.md) 한국어 해석
 
@@ -45,6 +73,10 @@ Windows와 WSL에서 화면을 조작할 때는 사용자가 다른 도구를 �
 - Windows PowerShell — `& (Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe') -I ./skydive_server.py status`
 
 필요에 따라 위 명령의 `status`를 바꿔 실행합니다.
+
+Windows와 WSL 클라이언트에서 `status`와 `list`가 `state=access_denied`를 반환하면 `stage`로 거부된 단계를 확인합니다. `session_file`은 세션 파일 읽기, `broker_request`는 서버 요청 단계입니다. 권한 변경, 서버 시작, 재시도 없이 중단합니다.
+
+`status`의 사유가 `adapter_missing`이면 `client_adapter_checks`에서 현재 클라이언트의 빌드 조건을 확인합니다. `tlbimp_x64=false`는 Program Files (x86) 아래 `Microsoft SDKs/Windows/v10.0A/bin/NETFX 4.8 Tools/x64/TlbImp.exe`에서 .NET Framework 4.8 SDK 도구를 찾지 못했다는 뜻입니다. 실행 중인 서버의 모드는 유지됩니다. 재시작은 기존 작업을 모두 확인한 뒤 사용자와 협의합니다.
 
 세션 키 없음(`missing_session_key`)만으로 이전 UAC 취소 여부는 알 수 없습니다. 이미 시작을 시도했다면 다시 실행하지 말고 당시 `start`의 JSON을 확인합니다. `start_failed`에서 `elevation_cancelled`는 Windows 취소 코드 1223, `access_denied`는 접근 거부입니다. 둘 다 우회 없이 중단합니다. `launch_failed`는 Windows Python과 실행 파일 접근 권한을 점검합니다. `startup_unconfirmed`이면 재실행 없이 `status`만 한 번 확인하고 미해결 시 포트 47826과 기존 작업을 확인합니다.
 
@@ -109,7 +141,7 @@ sh ./wsl-client.sh submit 'Return exactly SKY-EXAMPLE. Do not open or change any
 
 ## Windows 초안 보호와 자동 제출
 
-Windows .NET Framework 4.8 SDK의 x64 TlbImp와 Framework64 C# 컴파일러가 설치된 환경에서는 start가 관리자 승인 전에 windows/build.py로 UI Automation 도구를 빌드합니다. 빌드 결과는 사용자 LOCALAPPDATA 아래 skydive-server에 저장하고 서버가 호출할 때마다 시작 시 전달된 SHA-256과 대조합니다. 서버 상태의 guarded=true가 이 경로를 나타냅니다. SDK 또는 소스가 없는 설치에서는 기존 CLI run을 사용하며 자동 정리는 지원하지 않습니다. 빌드 실패 시 시작을 중단합니다.
+일반 `start`는 설치한 어댑터를 관리자 승인 전과 서버 실행 시 확인하고, 호출할 때마다 SHA-256을 대조합니다. 보호 기능이 없는 기존 CLI 방식은 별도 전경 실행인 `serve`에서 사용합니다. `start`가 이 방식으로 자동 전환하지 않습니다.
 
 - 검증한 Windows 어댑터가 표준 입력으로 받은 문장으로 CLI 호환 티켓을 만들고 공식 앱, 빈 입력창, 포커스와 요청 해시를 확인합니다. 입력 후 잠시 포커스를 기다리고 해당 앱에 Enter 키다운이 전달되면 다시 누르지 않습니다. 같은 티켓으로 CLI result를 조회합니다.
 - 전송하지 못한 것이 확실하면 동일한 입력창에서 요청 전체 해시를 두 번 대조해 자기 초안만 지웁니다. 완료된 작업도 같은 티켓의 결과가 확인된 경우만 잔여 문장을 정리합니다. 다른 초안이나 수정된 내용은 보존합니다. 전송이 불확실하면 잠금을 유지하고 result ID로만 조회합니다. not_sent는 전송 전 실패입니다.
@@ -159,7 +191,7 @@ run check-draft는 무해한 응답 테스트 한 건을 실행합니다. 빈 �
 
 보호 모드에서는 요청 해시와 제출 정보를 확인한 작업에 한해 로컬 작업 기록의 이벤트 수와 개정 번호를 읽기 전용으로 집계합니다. 명령, 실행 결과, 추론 이벤트의 집계가 이전 최댓값보다 증가하면 대기를 연장합니다. 이벤트 본문은 반환하거나 기록하지 않습니다. 단순 working 표시, 다른 작업, 상태 조회는 연장 사유가 아닙니다. progress_updates는 증가를 관측한 횟수입니다.
 
-SDK가 없거나 기록을 읽을 수 없으면 마지막 관측 시점(없으면 제출 시도)부터 약 3분 후 idle_timeout=true로 미확정 결과를 반환합니다. 긴 단일 명령처럼 중간 기록이 없는 작업도 해당합니다. 이는 앱 중지와 별개이며 대기열 15분 제한과 서버의 --idle-seconds 설정은 그대로입니다.
+어댑터가 없거나 기록을 읽을 수 없으면 마지막 관측 시점(없으면 제출 시도)부터 약 3분 후 idle_timeout=true로 미확정 결과를 반환합니다. 긴 단일 명령처럼 중간 기록이 없는 작업도 해당합니다. 이는 앱 중지와 별개이며 대기열 15분 제한과 서버의 --idle-seconds 설정은 그대로입니다.
 
 ## APM 패키지 관리
 

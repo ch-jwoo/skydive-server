@@ -12,7 +12,7 @@ This is an independent community project. It is unaffiliated with OpenAI and Wan
 
 - Windows 10 22H2 or later, x64, Python 3.10+, .NET Framework 4.8, and an unlocked desktop with Skydive set up. Windows ARM, native Linux and macOS servers are unsupported.
 - Review the upstream Windows release and verify its checksum. Install its executable as `$HOME/.local/bin/skydive.exe`. The broker checks its pinned SHA-256 before each use.
-- For guarded draft handling and standard input, install the Windows .NET Framework 4.8 SDK with x64 TlbImp and the Framework64 C# compiler. The launcher checks the bundled sources before building the adapter locally. No third-party Python packages are required.
+- Use the reviewed Windows adapter ZIP matching the installed skill. Normal startup needs no SDK or third-party Python packages.
 - WSL only requires interop, wslpath, Windows uv.exe on PATH and a Windows uv installation of apm-cli providing Python. Run `sh ./wsl-client.sh` followed by the same arguments as the Python entry point.
 
 ## Install the Codex and Claude Code skill
@@ -43,6 +43,36 @@ apm --version
 apm install -g "$PWD" --target codex,claude
 ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKILL.md
 ```
+
+## Install the guarded adapter once
+
+The source skill contains no binary. Obtain `skydive-adapter-1.0.0-win-x64-net48.zip` from the matching approved release and save it locally, unopened. This development revision has **no reviewed binary pins yet**. It stops with `adapter_unpinned` until maintainers complete release review. Never take pin values from the download.
+
+From the reviewed Windows skill directory in PowerShell, check `status` first. If offline, with no outstanding work or previous launch attempt, install and start in one command. Approve UAC yourself.
+
+```powershell
+$py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.0.0-win-x64-net48.zip'
+& $py -I ./skydive_server.py start --install-from $zip
+```
+
+For installation or repair only, use `& $py -I ./skydive_server.py install-adapter --install-from $zip` instead. This does not start or stop anything. The launcher validates the complete ZIP, manifest and executable, then atomically installs the executable under `%LOCALAPPDATA%/skydive-server/<sha256>.exe`. Reinstalling identical bytes leaves the file untouched. Existing sessions are reused by `start` before installation. Never restart to replace an active session. Check `status` and `list`, resolve outstanding work and drafts, and coordinate any later shutdown.
+
+Subsequent offline launches use plain `start` from Windows or WSL under the same Windows account. Sync and startup never fetch an adapter. Verify `authenticated=true` and `guarded=true`, then check `can_submit` separately. For `adapter_missing` or `adapter_invalid`, inspect the cache and repair only from the matching reviewed ZIP. For `package_invalid` or `adapter_incompatible`, check the release, Windows x64 and .NET Framework 4.8 runtime. No automatic build or fallback occurs. Stop on access denial or cancellation.
+
+### Maintainers and developers
+
+Only `start --build-local` opts into building verified sources for that launch with the .NET Framework 4.8 SDK, x64 TlbImp and Framework64 C# compiler. Use a trusted local checkout. A developer build never changes the release pins.
+
+1. Review the source, adapter version, protocol and pinned inputs. Run the checks workflow manually at that revision. Windows runs `python -B release_adapter.py` and must build successfully. Retrieve the inner ZIP from the commit-specific artifact. CI only stages a candidate.
+2. Verify the run, commit, compiler environment, manifest, licenses and both SHA-256 values independently. Review the actual binary. Pin that ZIP and executable as `PACKAGE_SHA256` and `ADAPTER_SHA256` in `skydive_server.py`. Run `python -B test_package.py --refresh` and `python -B -m unittest discover`. Test installation on a clean Windows x64 host without the SDK. Publish only the exact reviewed ZIP with the approved source release. Rebuilds can produce different bytes.
+3. Review the final revision and file hashes separately in agent-global-config before changing its checkout pins. Keep binary files and downloads out of APM and normal sync.
+
+## Session diagnostics
+
+For Windows and the WSL client, `status` and `list` distinguish a denied session file read (`stage=session_file`) from a denied broker request (`stage=broker_request`). On `state=access_denied`, stop without changing permissions, starting the server or retrying.
+
+If `status` reports `adapter_missing`, inspect `client_adapter_checks`. These flags describe the client's local build prerequisites. A false `tlbimp_x64` means the launcher could not find the .NET Framework 4.8 SDK tool at `Microsoft SDKs/Windows/v10.0A/bin/NETFX 4.8 Tools/x64/TlbImp.exe` under Program Files (x86). The running broker keeps its current mode. Resolve outstanding work before arranging any restart with the user.
 
 A missing session key cannot establish a previous UAC cancellation. After a start attempt, use its JSON output and do not relaunch. For `start_failed`, stop on `elevation_cancelled` (Windows error 1223) or `access_denied` without bypassing UAC. For `launch_failed`, check Windows Python and file access. For `startup_unconfirmed`, check `status` once, then inspect port 47826 and outstanding work if unresolved.
 
@@ -88,7 +118,7 @@ Expected result: state=result, request_matched=true and text=SKY-SERVER-7391. Ve
 - By default the server runs until you issue `stop` (`--idle-seconds 0`). To enable automatic shutdown, use `start --idle-seconds 600` (60–86400 seconds). Jobs and restores reset the timer. Read-only checks do not. Changes take effect on the next launch.
 - Each run writes UTC start and exit events to a new `%LOCALAPPDATA%\skydive-server-*.log` when possible. Only the latest 32 runs are kept (up to 512 bytes each). When allowed, `start` launches the broker outside the inherited Windows job. Logs show the launch mode and actual job membership (`in_job`). On failure the original process continues with `launch=fallback_<error code>`. For `start`, a separate Windows process records `process_exit` with the exit code in decimal and hex. A missing broker `exit` before `process_exit` suggests interrupted cleanup, even with code zero. The code cannot identify who stopped the process. Killing both processes or shutting down Windows can leave the log incomplete.
 
-Guarded mode uses CLI-compatible ticket creation, checked UI submission and CLI result polling. It preserves unrelated drafts. To recover an identified unsent draft after shutdown, supply `--discard ID` at startup. This checks the task store and full draft hash. Without the SDK the server uses upstream run and cannot perform guarded cleanup. Stop pre-release servers with their matching clients before upgrading.
+Guarded mode uses CLI-compatible ticket creation, checked UI submission and CLI result polling. It preserves unrelated drafts. To recover an identified unsent draft after shutdown, supply `--discard ID` at startup. This checks the task store and full draft hash. Plain foreground `serve` uses upstream run and cannot perform guarded cleanup. Guarded startup never falls back to this mode. Stop pre-release servers with their matching clients before upgrading.
 
 ## Development
 
@@ -128,7 +158,7 @@ Only a new high in the aggregate revision count of reasoning, command and
 command-result events renews the three-minute timer. The server does not
 return or log event contents. progress_updates counts observed increases.
 Other jobs, polling and a static working indicator do not renew the timer.
-Without the SDK or readable events, silence is measured from the last observed
+Without the adapter or readable events, silence is measured from the last observed
 increase or the submission attempt. Even a long silent command can return
 unconfirmed with idle_timeout=true. This neither cancels desktop work nor
 changes queue expiry or --idle-seconds.

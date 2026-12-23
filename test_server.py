@@ -154,7 +154,7 @@ class Tests(unittest.TestCase):
                     self.assertEqual(reply['reason'], 'missing_session_key' if not path.exists() else 'connection_refused')
                     self.assertFalse(reply['can_submit'])
                     path.write_bytes(bytes(32))
-                for error in (TimeoutError, PermissionError, ValueError):
+                for error in (TimeoutError, ValueError):
                     request.side_effect = error()
                     with self.assertRaises(error):
                         s.client(path, args)
@@ -167,6 +167,55 @@ class Tests(unittest.TestCase):
                     s.client(path, args)
                 request.assert_called_once()
             start.assert_called_once()
+
+    def test_probe_denied(self):
+        with patch.object(s, 'start') as start, patch.object(s, 'request') as request, patch(
+                'builtins.print') as output, patch.object(Path, 'read_bytes') as read:
+            error = PermissionError('private path')
+            for action in ('status', 'list'):
+                args = Namespace(action=action, name=None, stdin=False)
+                for stage in ('session_file', 'broker_request'):
+                    request.reset_mock()
+                    request.side_effect = error
+                    read.side_effect = error if stage == 'session_file' else None
+                    read.return_value = bytes(32)
+                    self.assertEqual(s.client(Path('session'), args), 1)
+                    raw = output.call_args.args[0]
+                    self.assertNotIn('private path', raw)
+                    reply = json.loads(raw)
+                    self.assertEqual(reply['stage'], stage)
+                    self.assertEqual(reply['state'], 'access_denied')
+                    self.assertFalse(reply['can_submit'])
+                    self.assertFalse(reply['authenticated'])
+                    self.assertEqual(request.call_count, int(stage == 'broker_request'))
+            args.action, args.name = 'submit', 'test'
+            with self.assertRaises(PermissionError):
+                s.client(Path('session'), args)
+            start.assert_not_called()
+
+    def test_adapter_checks(self):
+        with TemporaryDirectory() as tmp, patch.dict(s.os.environ, {
+                'ProgramFiles(x86)': tmp, 'WINDIR': tmp}), patch.object(
+                s, 'request') as request, patch('builtins.print') as output:
+            home = Path(tmp)
+            key = home/'session'
+            key.write_bytes(bytes(32))
+            args = Namespace(action='status', name=None, stdin=False)
+            request.return_value = dict(state='idle', reason='adapter_missing', can_submit=False)
+            s.client(key, args)
+            reply = json.loads(output.call_args.args[0])
+            self.assertTrue(reply['authenticated'])
+            self.assertFalse(reply['can_submit'])
+            self.assertEqual(reply['reason'], 'adapter_missing')
+            self.assertEqual(reply['client_adapter_checks'], dict(
+                build_script=True, tlbimp_x64=False, framework64_csc=False, ui_automation_core=False))
+            for relative in ('Microsoft SDKs/Windows/v10.0A/bin/NETFX 4.8 Tools/x64/TlbImp.exe',
+                             'Microsoft.NET/Framework64/v4.0.30319/csc.exe', 'System32/UIAutomationCore.dll'):
+                tool = home/relative
+                tool.parent.mkdir(parents=True)
+                tool.touch()
+            self.assertTrue(all(s.adapter_checks().values()))
+            request.assert_called_once_with(bytes(32), 'status')
 
     def test_clients_do_not_elevate(self):
         with patch.object(s, 'elevate') as launch:
@@ -183,7 +232,7 @@ class Tests(unittest.TestCase):
     def test_start(self, request, port):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch:
             path = Path(tmp)/'key'
-            launch.side_effect = lambda discard, idle, activity: path.write_bytes(secrets.token_bytes(32))
+            launch.side_effect = lambda discard, idle, activity, package, local: path.write_bytes(secrets.token_bytes(32))
             self.assertEqual(s.start(path), 'started')
             self.assertEqual(s.start(path), 'already_running')
             with self.assertRaises(SystemExit):
@@ -197,7 +246,7 @@ class Tests(unittest.TestCase):
 
     def test_launch_failure_report(self):
         with TemporaryDirectory() as tmp, patch.dict(s.os.environ, LOCALAPPDATA=tmp), patch.object(
-                s, 'sdk_available', return_value=False), patch.object(s, 'available_port'), patch.object(
+                s, 'resolve_adapter', return_value='a'*64), patch.object(s, 'available_port'), patch.object(
                 s.ctypes, 'WinDLL', create=True) as lib, patch.object(
                 s.ctypes, 'set_last_error', create=True) as clear, patch.object(
                 s.ctypes, 'get_last_error', create=True) as last, patch('builtins.print') as output:
@@ -352,7 +401,7 @@ with s.lifecycle_log(s.Path(sys.argv[1]), 0, watch=True) as record:
 
     @unittest.skipUnless(s.os.name == 'nt', 'Windows launch arguments')
     def test_windows_args(self):
-        with patch.object(s, 'sdk_available', return_value=False), patch.object(s.ctypes, 'WinDLL') as lib:
+        with patch.object(s, 'resolve_adapter', return_value='a'*64), patch.object(s.ctypes, 'WinDLL') as lib:
             launch = lib.return_value.ShellExecuteW
             launch.return_value = 33
             s.elevate()

@@ -1,5 +1,5 @@
 name: checks
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -17,9 +17,16 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -B -m unittest discover
-      - name: Build Windows adapter when SDK is available
+      - name: Build and verify Windows release candidate
         if: runner.os == 'Windows'
-        run: python -B -c "import skydive_server as s; print(s.build_adapter(s.Path('windows')) if s.sdk_available() else 'SDK unavailable')"
+        run: python -B release_adapter.py
+      - name: Archive candidate for independent review
+        if: runner.os == 'Windows' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/release/adapter-v1.0.0')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: adapter-${{ github.sha }}
+          path: dist/skydive-adapter-*-win-x64-net48.zip
+          if-no-files-found: error
   secret-scan:
     runs-on: ubuntu-latest
     steps:

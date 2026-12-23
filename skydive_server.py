@@ -159,7 +159,7 @@ class VoiceMeter:
     def sample(self):
         if self.proc is None or self.proc.poll() is not None:
             self.close()
-            exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(self.digest+'.exe')
+            exe = adapter_path(self.digest)
             with verified(exe, self.digest):
                 self.proc = subprocess.Popen([str(exe), 'listen', '-'], cwd=exe.parent,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -333,7 +333,7 @@ def adapter(digest, action, ticket, text=''):
         valid = action in ('prepare', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
     if not re.fullmatch('[a-f0-9]{64}', digest) or not valid:
         raise ValueError('Invalid adapter or ticket')
-    exe = Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(digest+'.exe')
+    exe = adapter_path(digest)
     with verified(exe, digest):
         proc = subprocess.run([str(exe), action, ticket], cwd=exe.parent, input=text.encode(),
                               capture_output=True, timeout=35, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -425,7 +425,7 @@ HINTS = {
     'blocked': '미확정 작업이 있습니다. result ID와 대상 화면을 확인하고 재제출하지 마세요.',
     'busy': '기존 작업이 끝날 때까지 기다리세요.',
     'inspection_failed': 'UI 어댑터 상태를 확인할 수 없습니다. 설치 및 권한을 확인하세요.',
-    'adapter_missing': '자동 복구 어댑터가 없습니다. 직접 Control computer를 열고 SDK 설치를 확인하세요.',
+    'adapter_missing': '자동 복구 어댑터가 없습니다. 검토된 어댑터 설치와 기존 작업을 확인하세요.',
     'cannot_expand': '버튼을 자동으로 펼칠 수 없습니다. Control computer를 직접 여세요.',
     'activation_failed': '창을 자동으로 열 수 없습니다. 시작 메뉴에서 Skydive를 여세요.',
 }
@@ -972,6 +972,15 @@ def sdk_available():
     return (sdk/'TlbImp.exe').is_file()
 
 
+def adapter_checks():
+    # Client-side prerequisites only. They cannot establish how a running broker started.
+    win = os.environ.get('WINDIR')
+    return dict(build_script=(Path(__file__).resolve().parent/'windows/build.py').is_file(),
+                tlbimp_x64=bool(os.environ.get('ProgramFiles(x86)')) and sdk_available(),
+                framework64_csc=bool(win) and (Path(win)/'Microsoft.NET/Framework64/v4.0.30319/csc.exe').is_file(),
+                ui_automation_core=bool(win) and (Path(win)/'System32/UIAutomationCore.dll').is_file())
+
+
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
@@ -1001,6 +1010,14 @@ def build_adapter(src):
         return subprocess.check_output([sys.executable, '-I', str(Path(folder)/'build.py')], timeout=60)
 
 
+def build_digest():
+    output = build_adapter(Path(__file__).resolve().parent/'windows')
+    digest = output.strip().rpartition(b'\n')[2].decode('ascii')
+    if not re.fullmatch('[a-f0-9]{64}', digest):
+        raise ValueError('Invalid build digest')
+    return digest
+
+
 class StartupFailure(SystemExit):
     def __init__(self, reason, hint, **codes):
         super().__init__(hint)
@@ -1008,24 +1025,110 @@ class StartupFailure(SystemExit):
                             reason=reason, hint=hint, **codes)
 
 
-def elevate(discard=None, idle=0, activity=(180, 5)):
+# Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
+# No trust input from the archive, environment, download site or mutable cache.
+ADAPTER_VERSION = '1.0.0'
+PACKAGE_SHA256 = None
+ADAPTER_SHA256 = None
+MAX_PACKAGE = 8 * 1024 * 1024
+
+
+def adapter_manifest(digest):
+    return dict(version=ADAPTER_VERSION, protocol=1, target='win-x64-net48',
+                sha256=digest, inputs=INPUTS, cli_sha256=SHA256)
+
+
+def adapter_path(digest):
+    return Path(os.environ['LOCALAPPDATA'])/'skydive-server'/(digest+'.exe')
+
+
+def check_adapter_host():
+    arch = os.environ.get('PROCESSOR_ARCHITEW6432') or os.environ.get('PROCESSOR_ARCHITECTURE', '')
+    if arch.upper() != 'AMD64':
+        raise StartupFailure('adapter_incompatible', 'Windows x64 is required.')
+    import winreg
+    key = r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as net:
+        release, _ = winreg.QueryValueEx(net, 'Release')
+    if not isinstance(release, int) or release < 528040:
+        raise StartupFailure('adapter_incompatible', '.NET Framework 4.8 or later is required.')
+
+
+def read_package(package, package_hash, digest):
+    import io
+    import zipfile
+    with package.open('rb') as stream:
+        data = stream.read(MAX_PACKAGE + 1)
+    if len(data) > MAX_PACKAGE or hashlib.sha256(data).hexdigest() != package_hash:
+        raise StartupFailure('package_invalid', 'Check the reviewed release ZIP and version.')
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if sorted(archive.namelist()) != ['LICENSE', 'LICENSE.Wangnov', 'adapter.exe', 'manifest.json']:
+                raise ValueError
+            if any(i.compress_type != zipfile.ZIP_STORED or i.file_size > MAX_PACKAGE
+                   for i in archive.infolist()):
+                raise ValueError
+            expected = json.dumps(adapter_manifest(digest), sort_keys=True).encode()
+            if archive.read('manifest.json') != expected:
+                raise StartupFailure('adapter_incompatible', 'Use the matching reviewed adapter release.')
+            binary = archive.read('adapter.exe')
+            if not binary or hashlib.sha256(binary).hexdigest() != digest:
+                raise ValueError
+            return binary
+    except (zipfile.BadZipFile, ValueError, RuntimeError):
+        raise StartupFailure('package_invalid', 'Invalid release contents.') from None
+
+
+def install_binary(target, binary):
+    import tempfile
+    target.parent.mkdir(exist_ok=True)
+    if target.resolve() != target.absolute():
+        raise StartupFailure('adapter_invalid', 'Unexpected adapter link. Inspect the local cache.')
+    if target.exists() and target.stat().st_size == len(binary) and target.read_bytes() == binary:
+        return
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        staged = Path(folder)/'adapter.exe'
+        staged.write_bytes(binary)
+        os.replace(staged, target)
+
+
+def resolve_adapter(package=None, local=False):
+    try:
+        try:
+            check_adapter_host()
+        except FileNotFoundError:
+            raise StartupFailure('adapter_incompatible', '.NET Framework 4.8 is required.') from None
+        if local:
+            if not sdk_available():
+                raise StartupFailure('sdk_missing', 'Local builds require the .NET Framework 4.8 SDK.')
+            digest = build_digest()
+        else:
+            if not all(re.fullmatch('[a-f0-9]{64}', h or '') for h in (PACKAGE_SHA256, ADAPTER_SHA256)):
+                raise StartupFailure('adapter_unpinned', 'Use a reviewed release with adapter pins.')
+            digest = ADAPTER_SHA256
+            if package is not None:
+                binary = read_package(package, PACKAGE_SHA256, digest)
+                install_binary(adapter_path(digest), binary)
+        with verified(adapter_path(digest), digest):
+            return digest
+    except PermissionError:
+        raise StartupFailure('access_denied', 'Adapter access denied. Stop without retrying.') from None
+    except FileNotFoundError:
+        raise StartupFailure('adapter_missing', 'Check the local package or install the matching adapter.') from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise StartupFailure('adapter_invalid', 'Check the verified package, cache or developer build.') from None
+
+
+def elevate(discard=None, idle=0, activity=(180, 5), package=None, local=False):
     # Bind the elevated process to exactly the reviewed bytes at launch.
     source = Path(__file__).resolve()
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     exe = Path(sys._base_executable).resolve()
     options = ['--idle-seconds', str(idle), '--activity-timeout', str(activity[0]),
                '--activity-check-interval', str(activity[1])]
-    build = source.parent/'windows/build.py'
-    if build.is_file() and sdk_available():
-        output = build_adapter(build.parent)
-        digest_ui = output.decode('ascii').strip().splitlines()[-1]
-        if not re.fullmatch('[a-f0-9]{64}', digest_ui):
-            raise ValueError('Adapter build failed')
-        options.extend(['--adapter', digest_ui])
-        if discard:
-            options.extend(['--discard', discard])
-    elif discard:
-        raise SystemExit('Adapter unavailable. Existing draft preserved.')
+    options.extend(['--adapter', resolve_adapter(package, local)])
+    if discard:
+        options.extend(['--discard', discard])
     params = subprocess.list2cmdline(['-I', '-S', '-c', BACKGROUND_LOADER, str(source), digest,
                                      os.environ['LOCALAPPDATA'], 'initial', *options])
     shell = ctypes.WinDLL('shell32', use_last_error=True).ShellExecuteW
@@ -1075,7 +1178,7 @@ def available_port():
             raise SystemExit('Port 47826 unavailable. Check for startup or another listener. No launch.') from None
 
 
-def start(path, discard=None, idle=0, activity=(180, 5)):
+def start(path, discard=None, idle=0, activity=(180, 5), package=None, local=False):
     with startup_lock(path):
         key = None
         if path.exists():
@@ -1094,7 +1197,7 @@ def start(path, discard=None, idle=0, activity=(180, 5)):
                 return 'already_running'
         available_port()
         print('Local session key holders can request desktop actions.', file=sys.stderr)
-        elevate(discard, idle, activity)
+        elevate(discard, idle, activity, package, local)
         for _ in range(150):
             # The new listener binds before publishing its key. Never challenge
             # it with the stale key or retry a genuine authentication failure.
@@ -1119,8 +1222,8 @@ def read_task(stream):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['start', 'stop', 'queue', 'background', 'serve', 'status', 'prepare', 'wait', 'list', 'run', 'submit', 'result', 'restore'])
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('action', choices=['install-adapter', 'start', 'stop', 'queue', 'background', 'serve', 'status', 'prepare', 'wait', 'list', 'run', 'submit', 'result', 'restore'])
     parser.add_argument('name', nargs='?')
     parser.add_argument('--stdin', action='store_true')
     parser.add_argument('--idle-seconds', type=int, default=0,
@@ -1129,7 +1232,16 @@ def main():
     parser.add_argument('--activity-check-interval', type=int, default=5)
     parser.add_argument('--adapter', help=argparse.SUPPRESS)
     parser.add_argument('--discard', help='Clear only an explicitly identified unsent ticket at startup')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--install-from', type=Path, metavar='ZIP', help='Install a reviewed local adapter ZIP')
+    mode.add_argument('--build-local', action='store_true', help='Developer SDK build for this start only')
     args = parser.parse_args()
+    if args.build_local and args.action != 'start':
+        parser.error('--build-local requires start')
+    if args.install_from and args.action not in ('install-adapter', 'start'):
+        parser.error('--install-from requires install-adapter or start')
+    if args.action == 'install-adapter' and not args.install_from:
+        parser.error('Expected install-adapter --install-from ZIP')
     args.activity = (args.activity_timeout, args.activity_check_interval)
     if not 1 <= args.activity_check_interval <= 60 or not 0 <= args.activity_timeout <= 86400:
         parser.error('Activity timeout must be 0-86400 and interval 1-60 seconds')
@@ -1149,6 +1261,10 @@ def main():
     if args.action == 'background':
         if not ctypes.windll.shell32.IsUserAnAdmin():
             raise SystemExit('Administrator approval required')
+        if not re.fullmatch('[a-f0-9]{64}', args.adapter or ''):
+            parser.error('Missing adapter digest')
+        with verified(adapter_path(args.adapter), args.adapter):
+            pass
         serve(path, background=True,
               digest=args.adapter, discard=args.discard, idle=args.idle_seconds, activity=args.activity)
         return
@@ -1165,30 +1281,57 @@ def main():
     return client(path, args)
 
 
+def probe_denied(stage):
+    # OSError text may contain a private path. Never classify denied access as offline.
+    print(json.dumps(dict(state='access_denied', authenticated=False, can_submit=False,
+                          reason='access_denied', stage=stage,
+                          hint='Stop. Do not start the server, change permissions or retry.')))
+    return 1
+
+
 def client(path, args):
     probe = args.action in ('status', 'list')
     startup = None
-    if args.action == 'start':
+    if args.action in ('start', 'install-adapter'):
         try:
-            startup = start(path, args.discard, args.idle_seconds, getattr(args, 'activity', (180, 5)))
+            package = getattr(args, 'install_from', None)
+            if args.action == 'install-adapter':
+                digest = resolve_adapter(package)
+                print(json.dumps(dict(state='installed', version=ADAPTER_VERSION, sha256=digest)))
+                return 0
+            startup = start(path, args.discard, args.idle_seconds, getattr(args, 'activity', (180, 5)),
+                            package, getattr(args, 'build_local', False))
         except StartupFailure as failure:
+            if args.action == 'install-adapter':
+                failure.details['state'] = 'install_failed'
             print(json.dumps(failure.details))
             return 1
         args.action = 'status'
     if args.action == 'stop' and not path.exists():
         print(json.dumps(dict(state='already_stopped')))
         return
-    if probe and not path.exists():
+    try:
+        key = path.read_bytes()
+    except PermissionError:
+        if not probe:
+            raise
+        return probe_denied('session_file')
+    except FileNotFoundError:
+        if not probe:
+            raise
         print(json.dumps(dict(state='offline', authenticated=False, can_submit=False,
                               reason='missing_session_key', hint='No session key. Before submission only, run start once if permitted and not already attempted. Never retry or bypass denial or cancellation.')))
         return 2
-    key = path.read_bytes()
     if len(key) != 32:
         raise ValueError('Missing session key')
     if args.stdin and request(key, 'status').get('guarded') is not True:
         raise SystemExit('Standard input requires the guarded adapter')
     try:
         response = request(key, ' '.join(filter(None, [args.action, args.name])))
+    except PermissionError:
+        if not probe:
+            raise
+        return probe_denied('broker_request')
     except ConnectionRefusedError:
         if not probe:
             raise
@@ -1196,6 +1339,8 @@ def client(path, args):
                               reason='connection_refused', hint='Connection refused. Before submission only, run start once if permitted and not already attempted. Never retry or bypass denial or cancellation.')))
         return 2
     response['authenticated'] = True
+    if args.action == 'status' and response.get('reason') == 'adapter_missing':
+        response['client_adapter_checks'] = adapter_checks()
     if args.action in ('status', 'prepare', 'wait') and 'reason' not in response:
         # A running server may predate the recovery protocol.
         if response.get('state') == 'busy':

@@ -10,6 +10,8 @@ Check status from this skill directory.
 
 Replace `status` with the command you need.
 
+If `status` or `list` returns `state=access_denied`, report the stage (`session_file` or `broker_request`) and stop. For `adapter_missing`, report the missing guarded adapter. False `client_adapter_checks` flags only concern developer builds. If start reports a missing, unpinned, invalid or incompatible adapter or package, stop and request a reviewed matching release. Never fetch, install or build an adapter automatically. Do not install tools or restart the broker automatically.
+
 An offline probe cannot explain an earlier launch failure. Never repeat an attempted start for the same task. Report the original `start_failed` reason and hint. Stop on `elevation_cancelled` or `access_denied` without switching tools. For `startup_unconfirmed`, only recheck status once.
 
 1. Before any submission, if `status` or `list` reports `state=offline` (missing session key or connection refused, including WinError 10061), run `start` once before switching tools if permitted. Use the same command above with `start` in place of `status`. Only the user may approve Windows UAC. Never retry or bypass denial or cancellation.
