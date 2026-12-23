@@ -69,15 +69,20 @@ internal static class Dispatch {
             }
         }
         if(action=="verify") return Owned(t,Console.In.ReadToEnd())?"match":"mismatch";
-        Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
-        int pid=Native.ClientPid();
-        if(pid==0 || Native.UIAccess(pid)!=true || !Native.HasDesktop()) return "unavailable";
         using(var gate=File.Open(Path.Combine(Ticket.Root,"send.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
         using(var db=new TaskStore(TaskStore.Locate())) {
             t=Ticket.Load(id);
             var row=t.Match(db.Read(t));
-            var client=new Client(pid);
             var draft=new Draft(t,Ticket.Root);
+            if(action=="complete") {
+                string answer;
+                // Match and decode independently under the send lock. No editor writes.
+                return draft.Complete(t.Decode(row,out answer));
+            }
+            Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
+            int pid=Native.ClientPid();
+            if(pid==0 || Native.UIAccess(pid)!=true || !Native.HasDesktop()) return "unavailable";
+            var client=new Client(pid);
             string marker="Skydive draft test "+t.Tag;
             if(action=="restore") {
                 if(!draft.Exists) return "no_backup";

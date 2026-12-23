@@ -393,7 +393,7 @@ class Dispatch:
         try:
             return self.ui(self.digest, action, ticket)
         except (OSError, ValueError, subprocess.SubprocessError):
-            return 'restore_pending'
+            return 'cleanup_pending' if action == 'complete' else 'restore_pending'
 
 
 def ready(status, guarded=False):
@@ -402,7 +402,8 @@ def ready(status, guarded=False):
         return False
     if status.get('draft') is False:
         return status.get('ready') is True
-    return (guarded and status.get('draft') is True and status.get('state') == 'idle'
+    return (guarded and status.get('composer') is True and status.get('draft') is True
+            and status.get('state') == 'idle'
             and status.get('ui_access') is True)
 
 
@@ -466,6 +467,7 @@ class Session:
         if self.guarded and self.tasks.get('check') == CHECK:
             self.tasks.setdefault('check-draft', CHECK)
         self.pending = None
+        self.replace_ticket = None
         self.ids = set()
         self.stopping = False
 
@@ -475,6 +477,8 @@ class Session:
             attempted = set()
         while True:
             status = self.invoke('status')
+            # Opening the panel can reveal an existing draft. Use the same readiness
+            # checks as an already open editor. EnterOnce verifies stability before writing.
             reason = 'blocked' if self.pending is not None else diagnosis(status, self.guarded)
             if reason == 'inspect':
                 reason = self.invoke.panel('inspect')
@@ -486,8 +490,6 @@ class Session:
                     outcome = self.invoke.panel(RECOVERY_ACTION[reason])
                     if outcome not in ('activated', 'expanded'):
                         reason = outcome
-            if attempted and status.get('draft') is True:
-                reason = 'draft_present'
             result = dict(status, reason=reason, hint=HINTS.get(reason),
                           blocked=self.pending is not None, can_submit=reason == 'ready',
                           guarded=self.guarded, dynamic=True)
@@ -570,13 +572,17 @@ class Session:
             if not isinstance(ticket, str) or not re.fullmatch('[A-Za-z0-9_-]{1,64}', ticket):
                 return dict(state='unconfirmed')
             self.pending = ticket
+            self.replace_ticket = ticket if command.startswith('submit ') else None
             self.ids.add(ticket)
         else:
             return dict(state='denied')
         if result.get('state') in ('result', 'failed') and result.get('request_matched') is True:
             if self.pending == ticket:
                 if isinstance(self.invoke, Dispatch):
-                    result['draft_cleanup'] = self.invoke.finish(ticket)
+                    # Remember the original command across later result ID polls.
+                    replace = self.replace_ticket == ticket and result['state'] == 'result'
+                    result['draft_cleanup'] = self.invoke.finish(ticket, 'complete' if replace else 'finish')
+                self.replace_ticket = None
                 self.pending = None
             return result
         return dict(state='unconfirmed', id=ticket, reason=result.get('reason', result.get('state')))
@@ -985,8 +991,8 @@ def adapter_checks():
 INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
     'Client.cs': '25f7512a6e33c5faa90644a83036ab4918fafdaa8b7b02601f749c81fbe54002',
-    'Dispatch.cs': '3685c624fdada880b78b888b29942449b8ba149a189200c381be813ce06d4547',
-    'Draft.cs': 'cac1d8d570de9300525387985e3b4cc966ab5dc00c16a098e71bcff6a59a8157',
+    'Dispatch.cs': '6b1dbee6b56eb2d69cf71aff9ec8e55e5222329724be7dfe2bb8ef651283935a',
+    'Draft.cs': 'a1fb1521c836d956d0b83617457dff6a575f03753bd882e768c708c3a9971fa6',
     'Focus.cs': '184f32e6dc15703717fe5cf5b293c8d93dc72d0d0126952e85eb79e6eace5638',
     'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
     'TaskStore.cs': 'c9346a193ce316484dceda7b3760dd97ceaca6b880d807a508fcdc83ba16cb3b',
@@ -1027,14 +1033,14 @@ class StartupFailure(SystemExit):
 
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
-ADAPTER_VERSION = '1.0.0'
-PACKAGE_SHA256 = '023705a1ffa97bae093d0a2b6723dab03b6eb7adb5281d52229e9657d603eb48'
-ADAPTER_SHA256 = 'bb36c7b4ebdfc01460df569ff08eb3fa874ace4c0477851428fa36ad57179aff'
+ADAPTER_VERSION = '1.1.0'
+PACKAGE_SHA256 = None
+ADAPTER_SHA256 = None
 MAX_PACKAGE = 8 * 1024 * 1024
 
 
 def adapter_manifest(digest):
-    return dict(version=ADAPTER_VERSION, protocol=1, target='win-x64-net48',
+    return dict(version=ADAPTER_VERSION, protocol=2, target='win-x64-net48',
                 sha256=digest, inputs=INPUTS, cli_sha256=SHA256)
 
 

@@ -56,7 +56,7 @@ class RecoveryTests(unittest.TestCase):
         result = self.session.handle('submit hello')
         self.assertEqual(result['state'], 'result')
         self.assertEqual([c.args[1] for c in self.ui.call_args_list],
-                         ['inspect', 'activate', 'inspect', 'expand', 'prepare', 'submit', 'finish'])
+                         ['inspect', 'activate', 'inspect', 'expand', 'prepare', 'submit', 'complete'])
 
     def test_collapsed_no_focus_never_resubmits(self):
         self.cli.side_effect = [dict(IDLE, composer=False), IDLE]
@@ -121,13 +121,81 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result['state'], 'disconnected')
         self.ui.assert_called_once_with('digest','inspect','-')
 
-    def test_draft_appears_during_expand(self):
-        self.cli.side_effect = [UNKNOWN, dict(IDLE, draft=True, ready=False)]
-        self.ui.side_effect = ['panel_collapsed', 'expanded']
+    def test_revealed_draft_is_replaced_once(self):
+        self.cli.side_effect = [UNKNOWN, dict(IDLE, draft=True, ready=False),
+                                dict(id='ZK123456', state='result', request_matched=True)]
+        self.ui.side_effect = ['panel_collapsed', 'expanded', 'ZK123456 aGVsbG8gZXhhY3Q=',
+                               'posted', 'discarded']
         result = self.session.handle('submit hello')
-        self.assertEqual(result['reason'], 'draft_present')
-        self.assertFalse(result['submitted'])
+        self.assertEqual(result['draft_cleanup'], 'discarded')
+        self.assertEqual(self.ui.call_args_list, [
+            call('digest', 'inspect', '-'), call('digest', 'expand', '-'),
+            call('digest', 'prepare', '-', 'hello'),
+            call('digest', 'submit', 'ZK123456', 'hello exact'),
+            call('digest', 'complete', 'ZK123456')])
+
+    def test_revealed_draft_diagnostics_never_write(self):
+        draft = dict(IDLE, draft=True, ready=False)
+        self.cli.side_effect = [UNKNOWN, draft, draft, draft]
+        self.ui.side_effect = ['panel_collapsed', 'expanded']
+        for mode in ('prepare', 'status', 'wait'):
+            result = self.session.handle(mode)
+            self.assertTrue(result['draft'])
+            self.assertTrue(result['can_submit'])
+        self.assertEqual(self.ui.call_args_list, [call('digest', 'inspect', '-'),
+                                                call('digest', 'expand', '-')])
+
+    def test_revealed_draft_busy_or_changed(self):
+        draft = dict(IDLE, draft=True, ready=False)
+        self.cli.side_effect = [UNKNOWN, dict(draft, state='working'), UNKNOWN, draft]
+        self.ui.side_effect = ['panel_collapsed', 'expanded', 'panel_collapsed', 'expanded',
+                               'ZK123456 aGVsbG8gZXhhY3Q=', 'draft_changed']
+        busy = self.session.handle('submit hello')
+        self.assertEqual(busy['reason'], 'busy')
+        self.assertFalse(busy['submitted'])
         self.assertEqual(self.ui.call_count, 2)
+        changed = self.session.handle('submit hello')
+        self.assertEqual(changed['reason'], 'draft_changed')
+        self.assertFalse(changed['submitted'])
+        self.assertEqual(self.ui.call_count, 6)
+
+    def test_revealed_draft_uncertain_latches_ticket(self):
+        self.cli.side_effect = [UNKNOWN, dict(IDLE, draft=True, ready=False)]
+        self.ui.side_effect = ['panel_collapsed', 'expanded', 'ZK123456 aGVsbG8gZXhhY3Q=', OSError()]
+        self.assertEqual(self.session.handle('submit hello')['state'], 'unconfirmed')
+        self.assertEqual(self.session.handle('submit another'), dict(state='blocked', id='ZK123456'))
+        self.assertEqual(self.ui.call_count, 4)
+
+    def test_late_success_discards_only_once_without_restoring_new_input(self):
+        ticket = 'ZK123456'
+        matched = dict(id=ticket, state='result', request_matched=True)
+        self.cli.side_effect = [dict(IDLE, draft=True, ready=False),
+                                dict(matched, request_matched=False), matched.copy(), matched.copy()]
+        editor = ['old draft']
+        def adapter(digest, action, name, text=None):
+            if action == 'prepare':
+                return 'ZK123456 aGVsbG8gZXhhY3Q='
+            if action == 'submit':
+                self.assertEqual(text, 'hello exact')
+                editor[0] = 'newer user input'
+                return 'posted'
+            self.assertEqual(action, 'complete')
+            return 'discarded'
+        self.ui.side_effect = adapter
+        self.assertEqual(self.session.handle('submit hello')['state'], 'unconfirmed')
+        self.assertEqual(self.ui.call_count, 2)
+        self.assertEqual(self.session.handle('submit another')['state'], 'blocked')
+        self.assertEqual(self.session.handle('result '+ticket)['draft_cleanup'], 'discarded')
+        self.assertNotIn('draft_cleanup', self.session.handle('result '+ticket))
+        self.assertEqual(editor[0], 'newer user input')
+        self.assertEqual([c.args[1] for c in self.ui.call_args_list], ['prepare', 'submit', 'complete'])
+
+    def test_failed_submission_keeps_recovery_path(self):
+        self.cli.side_effect = [dict(IDLE, draft=True, ready=False),
+                                dict(id='ZK123456', state='failed', request_matched=True)]
+        self.ui.side_effect = ['ZK123456 aGVsbG8gZXhhY3Q=', 'posted', 'restore_pending']
+        self.assertEqual(self.session.handle('submit hello')['draft_cleanup'], 'restore_pending')
+        self.ui.assert_called_with('digest', 'finish', 'ZK123456')
 
     def test_wait_timeout_and_prepare_failure(self):
         self.ui.side_effect = ['panel_collapsed', 'cannot_expand', 'composer_missing']

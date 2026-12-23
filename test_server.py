@@ -40,7 +40,7 @@ class Tests(unittest.TestCase):
     def test_guarded(self):
         from unittest.mock import Mock
         for stage in ('posted', 'not_sent_cleared', 'not_sent_preserved', 'error'):
-            ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', stage, 'empty'])
+            ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', stage, 'no_backup'])
             self.answer['id'] = 'ZK123456'
             invoke = Mock(side_effect=lambda action, *args: {
                 'status': self.status, 'result': self.answer,
@@ -52,7 +52,7 @@ class Tests(unittest.TestCase):
             ui.assert_any_call('digest', 'submit', 'ZK123456', 'hello exact')
             if stage == 'posted':
                 self.assertEqual(result['state'], 'result')
-                self.assertEqual(result['draft_cleanup'], 'empty')
+                self.assertEqual(result['draft_cleanup'], 'no_backup')
             elif stage == 'error':
                 self.assertEqual(session.handle('submit more')['state'], 'blocked')
             else:
@@ -61,11 +61,12 @@ class Tests(unittest.TestCase):
 
     def test_draft(self):
         from unittest.mock import Mock
-        status = dict(state='idle', draft=True, ready=False, ui_access=True, result_store=True)
+        status = dict(state='idle', composer=True, draft=True, ready=False, ui_access=True, result_store=True)
         self.assertFalse(s.ready(status))
+        self.assertFalse(s.ready(dict(status, composer=None), True))
         for change in (dict(state='working'), dict(result_store=False), dict(ui_access=False)):
             self.assertFalse(s.ready(dict(status, **change), True))
-        for outcome in ('restored', 'restore_pending'):
+        for outcome in ('discarded', 'cleanup_pending'):
             ui = Mock(side_effect=['ZK123456 aGVsbG8gZXhhY3Q=', 'posted', outcome])
             invoke = Mock(side_effect=lambda action, *args: status if action=='status'
                           else dict(self.answer, id='ZK123456'))
@@ -73,7 +74,7 @@ class Tests(unittest.TestCase):
             self.assertTrue(session.handle('status')['can_submit'])
             result = session.handle('submit hello')
             self.assertEqual(result['draft_cleanup'], outcome)
-            ui.assert_called_with('digest', 'finish', 'ZK123456')
+            ui.assert_called_with('digest', 'complete', 'ZK123456')
             self.assertIsNone(session.pending)
             self.assertEqual(session.handle('restore invalid')['state'], 'denied')
 

@@ -21,6 +21,15 @@ internal static class DraftTests {
         try { new Draft(t,Environment.CurrentDirectory).Load(); }
         catch(CryptographicException) { refused=true; }
         Check(refused);
+        foreach(string state in new[]{"unconfirmed","pending","failed","unverified"})
+            Check(d.Complete(state)=="preserved" && d.Load()==original);
+        refused=false;
+        try { new Draft(t,Environment.CurrentDirectory).Complete("result"); }
+        catch(CryptographicException) { refused=true; }
+        Check(refused && d.Exists);
+        Check(d.Complete("result")=="discarded" && !d.Exists);
+        Check(d.Complete("result")=="no_backup");
+        d.Save(original);
         Check(d.Confirm("edited")=="restore_pending" && d.Exists);
         Check(d.Confirm(original)=="restored" && !d.Exists);
     }

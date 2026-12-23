@@ -30,6 +30,14 @@ internal sealed class Draft {
         }
         if(Load()!=original) throw new InvalidDataException();
     }
+    // Successful default submissions never restore text into the editor.
+    internal string Complete(string state) {
+        if(state!="result") return "preserved";
+        if(!Exists) return "no_backup";
+        Load(); // Verify the user, ticket, profile and request before deletion.
+        File.Delete(path);
+        return "discarded";
+    }
     internal string Confirm(string value) {
         if(Load()!=value) return "restore_pending";
         File.Delete(path);
