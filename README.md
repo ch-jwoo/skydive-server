@@ -46,7 +46,7 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## Install the guarded adapter once
 
-The source skill contains no binary. Obtain `skydive-adapter-1.0.0-win-x64-net48.zip` from the matching approved release and save it locally, unopened. This development revision has **no reviewed binary pins yet**. It stops with `adapter_unpinned` until maintainers complete release review. Never take pin values from the download.
+The source skill contains no binary. Obtain [`skydive-adapter-1.0.0-win-x64-net48.zip`](https://github.com/ch-jwoo/skydive-server/releases/download/v1.2.0/skydive-adapter-1.0.0-win-x64-net48.zip) from the matching approved release and save it locally, unopened. The launcher checks both the archive and the executable against hashes pinned in this release. Never take pin values from the download.
 
 From the reviewed Windows skill directory in PowerShell, check `status` first. If offline, with no outstanding work or previous launch attempt, install and start in one command. Approve UAC yourself.
 

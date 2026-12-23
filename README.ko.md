@@ -37,7 +37,7 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## 보호 어댑터 최초 설치
 
-소스 스킬에는 실행 파일이 없습니다. 설치한 스킬과 일치하는 승인된 릴리스의 `skydive-adapter-1.0.0-win-x64-net48.zip`을 로컬에 저장하고 압축은 그대로 둡니다. **현재 개발본은 검토된 바이너리 해시가 없어** `adapter_unpinned`로 중단합니다. 다운로드한 파일의 값을 임의로 신뢰 목록에 넣지 마세요.
+소스 스킬에는 실행 파일이 없습니다. 설치한 스킬과 일치하는 승인된 릴리스의 [`skydive-adapter-1.0.0-win-x64-net48.zip`](https://github.com/ch-jwoo/skydive-server/releases/download/v1.2.0/skydive-adapter-1.0.0-win-x64-net48.zip)을 로컬에 저장하고 압축은 그대로 둡니다. 실행기는 이 릴리스에 고정된 두 해시로 ZIP과 실행 파일을 검증합니다. 다운로드한 파일의 값을 임의로 신뢰 목록에 넣지 마세요.
 
 Windows PowerShell에서 검토한 스킬 폴더로 이동해 먼저 `status`를 확인합니다. 오프라인이고 기존 작업과 앞선 시작 시도가 없을 때 다음 명령으로 설치와 시작을 한 번에 처리합니다. Windows UAC는 사용자가 직접 승인합니다.
 
