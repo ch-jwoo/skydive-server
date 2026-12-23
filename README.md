@@ -46,13 +46,13 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## Install the guarded adapter once
 
-Server 1.3.1 pins adapter 1.1.1 (protocol 2) from [Windows CI run 51389523734](https://github.com/ch-jwoo/skydive-server/actions/runs/51389523734). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.1.1-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
+Server 1.3.2 pins adapter 1.1.2 (protocol 2) from [Windows CI run 51393365389](https://github.com/ch-jwoo/skydive-server/actions/runs/51393365389). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.1.2-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
 
 From the reviewed Windows skill directory in PowerShell, check `status` first. If offline, with no outstanding work or previous launch attempt, install and start in one command. Approve UAC yourself.
 
 ```powershell
 $py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.1-win-x64-net48.zip'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.2-win-x64-net48.zip'
 & $py -I ./skydive_server.py start --install-from $zip
 ```
 
@@ -131,6 +131,8 @@ Project code is MIT licensed. Native.cs, Ticket.cs, TaskStore.cs and the adapted
 ## Working with an existing draft
 
 Use `can_submit` from status. In guarded mode an idle composer containing a stable text draft can accept a task even if the underlying CLI reports ready=false. The same rule applies to a draft revealed by reopening or expanding the panel. `status`, `wait` and `prepare` leave the text untouched. Only dispatch replaces it after checking the editor and text for changes. It saves text to a per-ticket Windows DPAPI file, verifies the copy, replaces the text with the new request and submits only that request. After a matched success, default `submit` deletes only that ticket’s authenticated backup (`draft_cleanup=discarded`, or `no_backup` if none existed). It never writes back to the editor on success. Unconfirmed delivery keeps the backup and blocks further submissions. A matched failure retains the safe restoration path. Formatting, selection and attachments are outside the text-only guarantee. Avoid typing into the composer during dispatch.
+
+Before the first write, `draft_text_changed` means the same editor returned a different value. It cannot establish who changed it. `editor_collapsed`, `editor_replaced`, `editor_unavailable` and `editor_busy` describe UI state only. Earlier `draft_changed` responses combined these cases. Preserve new input and never retry automatically. `queue_wait_ms` excludes adapter dispatch time.
 
 If another draft appears, the server preserves the newer text. For `restore_pending` or interrupted execution, inspect the task first. After resolving any outstanding submission, use `restore ID` on an idle, empty composer. This does not submit anything. Retain the ID. If guarded mode is unavailable, a draft still blocks submission.
 

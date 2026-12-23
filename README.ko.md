@@ -37,13 +37,13 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## 보호 어댑터 최초 설치
 
-서버 1.3.1은 [Windows CI 실행 51389523734](https://github.com/ch-jwoo/skydive-server/actions/runs/51389523734)에서 검토한 어댑터 1.1.1(프로토콜 2)을 사용합니다. 승인된 배포본이나 CI 아티팩트 안의 `skydive-adapter-1.1.1-win-x64-net48.zip`을 그대로 저장합니다. 실행기는 ZIP과 실행 파일을 각각 소스에 고정한 해시와 대조합니다.
+서버 1.3.2는 [Windows CI 실행 51393365389](https://github.com/ch-jwoo/skydive-server/actions/runs/51393365389)에서 검토한 어댑터 1.1.2(프로토콜 2)을 사용합니다. 승인된 배포본이나 CI 아티팩트 안의 `skydive-adapter-1.1.2-win-x64-net48.zip`을 그대로 저장합니다. 실행기는 ZIP과 실행 파일을 각각 소스에 고정한 해시와 대조합니다.
 
 Windows PowerShell에서 검토한 스킬 폴더로 이동해 먼저 `status`를 확인합니다. 오프라인이고 기존 작업과 앞선 시작 시도가 없을 때 다음 명령으로 설치와 시작을 한 번에 처리합니다. Windows UAC는 사용자가 직접 승인합니다.
 
 ```powershell
 $py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.1-win-x64-net48.zip'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.2-win-x64-net48.zip'
 & $py -I ./skydive_server.py start --install-from $zip
 ```
 
@@ -173,6 +173,8 @@ guarded=true에서 표준 입력은 UTF-8 한 줄을 받습니다. WSL에서는 
 ## 초안이 있는 경우
 
 status의 can_submit을 확인합니다. guarded=true이면 기존 CLI가 초안 때문에 ready=false를 반환하더라도 유휴 상태에서 변경 없는 텍스트를 보관하고 새 요청만 전송할 수 있습니다. 패널을 펼친 뒤 처음 보이는 초안에도 같은 기준을 적용합니다. `status`, `wait`, `prepare`는 입력을 바꾸지 않습니다. 제출할 때만 입력창과 내용이 그대로인지 재확인한 뒤 기존 텍스트 전체를 새 요청으로 교체해 한 번 전송합니다. 원문은 티켓별로 Windows DPAPI로 암호화해 로컬에 보관합니다. 기본 `submit` 성공을 해당 티켓과 대조하면 입력창에는 손대지 않고 검증한 백업만 삭제합니다(`draft_cleanup=discarded`, 백업이 없으면 `no_backup`). 이전 초안은 복원하지 않습니다. 전송 여부가 불명확하면 백업과 잠금을 유지합니다. 실패가 확인된 경우에는 새 입력을 보호하며 기존 복원 절차를 따릅니다. 서식, 선택 범위와 첨부 파일은 보장하지 않습니다. 제출 중에는 입력창 편집을 피하세요.
+
+첫 입력 전 `draft_text_changed`는 같은 편집 요소에서 값이 달라졌다는 뜻입니다. 변경 주체는 알 수 없습니다. `editor_collapsed`, `editor_replaced`, `editor_unavailable`, `editor_busy`는 각각 패널 접힘, 편집 요소 교체, 편집 불가, 작업 중을 나타냅니다. 이전 `draft_changed`만으로는 이를 구별할 수 없습니다. 새 입력을 보존하고 자동으로 재시도하지 마세요. `queue_wait_ms`에는 어댑터 전송 시간이 포함되지 않습니다.
 
 작업 중 다른 문장이 생기면 덮어쓰지 않습니다. restore_pending이나 비정상 종료 후에는 원래 티켓의 전송 상태를 확인하고 미결 작업을 해소한 뒤 빈 입력창에서 restore ID로 복원합니다. 이 명령은 전송하지 않습니다. 보호 모드가 없으면 기존처럼 초안을 유지하고 작업을 거부합니다.
 
