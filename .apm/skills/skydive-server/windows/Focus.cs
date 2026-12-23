@@ -2,6 +2,14 @@ using System;
 using System.Diagnostics;
 
 internal static class Focus {
+    internal static bool WaitIdle(Func<bool> quiet,Action<int> sleep) {
+        for(int i=0;i<100;i++) {
+            if(quiet()) return true;
+            sleep(100);
+        }
+        return quiet();
+    }
+
     // Only compare text after proving the same editable control is still present.
     internal static string Check(string state,bool collapsed,bool editable,bool sameRoot,
         Func<bool> sameField,Func<string> readValue,string expected) {

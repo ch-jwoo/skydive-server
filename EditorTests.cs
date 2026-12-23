@@ -8,7 +8,12 @@ namespace UIA {
     internal struct tagPOINT { internal int x,y; }
     internal struct Bounds { internal int left,top,right,bottom; }
     internal enum TreeScope { TreeScope_Descendants }
-    internal class IUIAutomationInvokePattern { internal void Invoke() { throw new Exception(); } }
+    internal class IUIAutomationInvokePattern { internal void Invoke() {
+        if(++Native.Invocations!=1 || IUIAutomation.Editor.Value.CurrentValue!="fresh request")
+            throw new Exception("Duplicate or incorrect invocation");
+        IUIAutomation.Editor.Value.CurrentValue="later user input";
+        if(Native.Uncertain) throw new InvalidOperationException("delivery uncertain");
+    } }
     internal class IUIAutomationValuePattern {
         internal int CurrentIsReadOnly=0;
         internal string CurrentValue="previous draft";
@@ -21,14 +26,19 @@ namespace UIA {
         internal string CurrentAutomationId="TaskText", CurrentName="";
         internal Bounds CurrentBoundingRectangle=new Bounds {left=0,top=0,right=80,bottom=40};
         internal IUIAutomationValuePattern Value=new IUIAutomationValuePattern();
-        internal object GetCurrentPattern(int id) { return Value; }
-        internal void SetFocus() { CurrentHasKeyboardFocus=1; }
-        internal class Children { internal int Length=0; internal IUIAutomationElement GetElement(int i) { throw new Exception(); } }
+        internal object GetCurrentPattern(int id) { if(id==10000) return new IUIAutomationInvokePattern(); return Value; }
+        internal void SetFocus() {
+            Native.FocusCalls++; CurrentHasKeyboardFocus=1;
+            if(Native.Resume) Native.Stamp++;
+        }
+        internal class Children { internal int Length=IUIAutomation.Send==null?0:1;
+            internal IUIAutomationElement GetElement(int i) { return IUIAutomation.Send; } }
         internal Children FindAll(TreeScope scope,object cond) {
             return new Children();
         }
     }
     internal class IUIAutomation {
+        internal static IUIAutomationElement Send;
         internal static IUIAutomationElement Editor=new IUIAutomationElement();
         internal IUIAutomationElement ElementFromHandle(IntPtr h) { return Editor; }
         internal IUIAutomationElement ElementFromPoint(tagPOINT pt) { throw new Exception(); }
@@ -47,8 +57,13 @@ internal static class Native {
     internal static string Class(IntPtr h) { return "fixture"; }
     internal static List<IntPtr> Windows(int pid) { return new List<IntPtr>{(IntPtr)1}; }
     internal static bool GetWindowRect(IntPtr h,out Rect r) { r=new Rect {Left=0,Top=0,Right=0,Bottom=0}; return false; }
-    internal static int Posts;
-    internal static bool Submit(int pid,IntPtr h) {
+    internal static int Posts, Invocations, FocusCalls;
+    internal static uint Stamp=1;
+    internal static bool Resume, Uncertain, Idle=true;
+    internal static uint? InputTime() { return Stamp; }
+    internal static bool Quiet() { return Idle; }
+    internal static bool Background(int pid) { return true; }
+    internal static bool Submit(int pid,IntPtr h,uint? stamp) {
         if(++Posts!=1 || IUIAutomation.Editor.Value.CurrentValue!="fresh request")
             throw new Exception("Unexpected simulated submission");
         IUIAutomation.Editor.Value.CurrentValue="later user input";
@@ -64,6 +79,32 @@ internal static class EditorTests {
            Native.Posts!=1 || value.Writes!=1 || draft.Load()!="previous draft" ||
            draft.Complete("result")!="discarded" || draft.Exists ||
            value.CurrentValue!="later user input") throw new Exception("Draft replacement failed");
-        Console.WriteLine("writes=1 posts=1 old_backup=discarded later_input=preserved");
+        if(Native.FocusCalls!=1) throw new Exception("Unexpected focus count");
+        Native.Resume=true;
+        IUIAutomation.Editor=new IUIAutomationElement();
+        IUIAutomation.Editor.Value.CurrentValue="";
+        if(new Client(42).EnterOnce("fresh request",draft)!="user_active" ||
+           IUIAutomation.Editor.Value.Writes!=0 || Native.Posts!=1)
+            throw new Exception("Input during focus was ignored");
+        Native.Resume=false;
+        Native.Idle=false;
+        Native.FocusCalls=0;
+        IUIAutomation.Send=new IUIAutomationElement {CurrentControlType=50000,
+            CurrentAutomationId="SendButton",CurrentName="Send"};
+        IUIAutomation.Editor=new IUIAutomationElement();
+        if(new Client(42).EnterOnce("fresh request",draft)!="posted" ||
+           Native.Invocations!=1 || Native.Posts!=1 || Native.FocusCalls!=0 ||
+           IUIAutomation.Editor.Value.Writes!=1 || draft.Complete("result")!="discarded" ||
+           IUIAutomation.Editor.Value.CurrentValue!="later user input")
+            throw new Exception("Background submission failed");
+        Native.Uncertain=true; Native.Invocations=0;
+        IUIAutomation.Editor.Value.CurrentValue="";
+        try {
+            new Client(42).EnterOnce("fresh request",draft);
+            throw new Exception("Swallowed uncertain invocation");
+        } catch(InvalidOperationException) {}
+        if(Native.Invocations!=1 || Native.Posts!=1 || Native.FocusCalls!=0)
+            throw new Exception("Repeated uncertain invocation");
+        Console.WriteLine("idle_posts=1 background_invokes=1 background_focus=0 resumed_writes=0 uncertain_retries=0");
     }
 }

@@ -34,6 +34,10 @@ internal static class FocusTests {
     }
     public static void Main() {
         CheckEditor();
+        int pauses=0;
+        if(!Focus.WaitIdle(()=>pauses==3,ms=>pauses++) || pauses!=3) throw new Exception("Idle wait");
+        pauses=0;
+        if(Focus.WaitIdle(()=>false,ms=>pauses++) || pauses!=100) throw new Exception("Busy timeout");
         Scenario(1,0,1,1);
         Scenario(3,0,3,1);
         Scenario(5,0,5,2);

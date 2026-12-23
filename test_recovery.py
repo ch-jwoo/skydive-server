@@ -91,7 +91,7 @@ class RecoveryTests(unittest.TestCase):
                                 ('Client.cs', 'Focus.cs', 'Draft.cs', 'Ticket.cs', 'TaskStore.cs'))],
                              cwd=tmp, check=True)
             outcome = s.subprocess.check_output([Path(tmp)/'editor.exe'], cwd=tmp)
-            self.assertEqual(outcome.strip(), b'writes=1 posts=1 old_backup=discarded later_input=preserved')
+            self.assertEqual(outcome.strip(), b'idle_posts=1 background_invokes=1 background_focus=0 resumed_writes=0 uncertain_retries=0')
 
     def test_wait_observes_prepare_opens(self):
         for mode in ('wait', 'prepare'):
@@ -101,9 +101,28 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(self.session.handle(mode)['can_submit'])
             self.assertEqual(self.ui.call_count, 1 if mode == 'wait' else 2)
 
+    def test_typing_blocks_expansion_before_ticket(self):
+        self.ui.side_effect = ['panel_collapsed', 'user_active']
+        result = self.session.handle('submit hello')
+        self.assertFalse(result['submitted'])
+        self.assertEqual(result['reason'], 'user_active')
+        self.assertEqual(self.ui.call_count, 2)
+
+    def test_previous_window_scoped_to_job(self):
+        self.cli.side_effect = [UNKNOWN, IDLE, IDLE]
+        self.ui.side_effect = ['panel_collapsed', 'expanded 123 42 456',
+                               'ZK123456 aGVsbG8gZXhhY3Q=', 'user_active',
+                               'ZK654321 aGVsbG8gZXhhY3Q=', 'no_focus']
+        first = self.session.handle('submit hello')
+        self.assertFalse(first['submitted'])
+        self.assertEqual(self.ui.call_args.kwargs['previous'], ('123','42','456'))
+        self.assertNotIn('456', first['hint'])
+        self.session.handle('submit hello')
+        self.assertFalse(self.ui.call_args.kwargs)
+
     def test_persistent_unknown(self):
         self.ui.side_effect = lambda _, action, ticket: 'activated' if action == 'activate' else 'taskbar_only'
-        with patch.object(s.time, 'monotonic', side_effect=[0, 1, 6]):
+        with patch.object(s.time, 'monotonic', side_effect=[0, 0, 1, 6]):
             result = self.session.handle('submit hello')
         self.assertFalse(result['submitted'])
         self.assertIn('시작 메뉴', result['hint'])

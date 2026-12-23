@@ -23,7 +23,14 @@ internal sealed class Snapshot {
     }
     internal IntPtr Root;
     internal IntPtr MainWindow;
-    internal IUIAutomationElement StopButton;
+    internal IUIAutomationElement StopButton, SendButton;
+    internal IntPtr SendRoot;
+    internal bool MultipleSend;
+    internal bool CanInvoke {
+        get { return State=="idle" && Field!=null && Value!=null && !ReadOnly &&
+            SendButton!=null && !MultipleSend && !OtherEdit && SendRoot==Root &&
+            SendButton.GetCurrentPattern(10000) is IUIAutomationInvokePattern; }
+    }
     internal IUIAutomationElement Field, OpenButton;
     internal IUIAutomationValuePattern Value;
 
@@ -72,6 +79,17 @@ internal sealed class Client {
         {
             if(s.OpenButton!=null && api.CompareElements(s.OpenButton,e)==0) s.Ambiguous=true;
             s.OpenButton=e;
+        }
+        // Only a uniquely identified submit control in the editor's own window.
+        if(type==50000 && (id=="Send" || id=="Submit" || id=="SendButton" ||
+           id=="SubmitButton" || id=="SendTask" || id=="SubmitTask" || id=="TaskSend" ||
+           id=="SendAction" || id=="SubmitAction") &&
+           (name=="Send" || name=="Submit" || name=="Send task" || name=="Submit task" ||
+            name=="Send message" || name=="Submit request" ||
+            name=="보내기" || name=="전송" || name=="제출" || name=="发送" || name=="提交")) {
+            if(s.SendButton!=null && api.CompareElements(s.SendButton,e)==0) s.MultipleSend=true;
+            s.SendButton=e;
+            s.SendRoot=root;
         }
         if(type!=50004) return;
         if(!Editor(type,id,name) || e.CurrentIsPassword!=0) { s.OtherEdit=true; return; }
@@ -142,7 +160,8 @@ internal sealed class Client {
         if(s.State!="idle") return s;
         if(s.Field==null && s.OpenButton!=null) {
             var open=s.OpenButton.GetCurrentPattern(10000) as IUIAutomationInvokePattern;
-            if(open!=null) open.Invoke();
+            if(open==null || !Native.Quiet()) return s;
+            open.Invoke();
             for(int i=0;i<25 && s.Field==null;++i) {
                 Thread.Sleep(120);
                 s=Read();
@@ -163,6 +182,7 @@ internal sealed class Client {
         var t=Read();
         if(!Editable(t) || t.Root!=s.Root || api.CompareElements(s.Field,t.Field)==0 ||
            Ticket.Hash(t.Value.CurrentValue)!=hash) return false;
+        if(!Native.Quiet()) return false;
         t.Value.SetValue("");
         Thread.Sleep(200);
         return Read().Ready;
@@ -188,6 +208,7 @@ internal sealed class Client {
         Thread.Sleep(250);
         var t=Read();
         if(!Same(s,t,current) || (current=="" && t.HasDraft)) return "restore_pending";
+        if(current!=original && !Native.Quiet()) return "restore_pending";
         if(current!=original) t.Value.SetValue(original);
         Thread.Sleep(250);
         var after=Read();
@@ -200,6 +221,7 @@ internal sealed class Client {
         Thread.Sleep(250);
         var t=Read();
         if(!t.Ready || !Same(s,t,"")) return false;
+        if(!Native.Quiet()) return false;
         t.Value.SetValue(marker);
         Thread.Sleep(300);
         return Same(t,Read(),marker);
@@ -225,33 +247,61 @@ internal sealed class Client {
             string problem=CheckEditor(s,Read(),original);
             if(problem!=null) return problem;
         }
-        string refusal=null;
-        var focused=Focus.Acquire(s, t=>t.Field.SetFocus(), Read, t=>{
-            refusal=CheckEditor(s,t,original);
-            return refusal==null && (original!="" || t.Ready);
-        }, Focused, Thread.Sleep);
-        if(focused==null) return refusal ?? "no_focus";
-        if(original!="") {
-            draft.Save(original);
-            // Disk and DPAPI work can outlast the current focus. Never restore
-            // over an edit made before our first write, including an empty field.
-            focused=Read();
-            refusal=CheckEditor(s,focused,original);
-            if(refusal!=null || !Focused(focused)) {
-                draft.Confirm(original);
-                return refusal ?? "no_focus";
-            }
+        bool direct=s.CanInvoke;
+        bool background=direct && Native.Background(pid);
+        if(!background && !Focus.WaitIdle(Native.Quiet,Thread.Sleep)) return "user_active";
+        uint? stamp=Native.InputTime();
+        if(!stamp.HasValue) return "user_active";
+        Func<bool> safe=()=>background ? Native.Background(pid) :
+            Native.Quiet() && Native.InputTime()==stamp;
+        // Recheck after waiting. Never focus a newly substituted editor.
+        var target=Read();
+        string refusal=CheckEditor(s,target,original);
+        if(refusal!=null) return refusal;
+        if(!safe()) return "user_active";
+        if(!direct) {
+            target=Focus.Acquire(target, t=>{
+                if(safe()) t.Field.SetFocus();
+            }, Read, t=>{
+                refusal=CheckEditor(s,t,original);
+                return safe() && refusal==null && (original!="" || t.Ready);
+            }, Focused, Thread.Sleep);
+            if(target==null) return !safe()?"user_active":(refusal ?? "no_focus");
         }
-        focused.Value.SetValue(text);
-        // Submit returns false only before a successful key-down. Wait for a
-        // stable editor and released modifiers, never post a second key-down.
+        if(original!="") draft.Save(original);
+        target=Read();
+        refusal=CheckEditor(s,target,original);
+        if(refusal==null && original=="" && !target.Ready) refusal="not_empty";
+        if(refusal==null && direct && (!target.CanInvoke ||
+           api.CompareElements(s.SendButton,target.SendButton)==0)) refusal="editor_replaced";
+        if(refusal==null && !direct && !Focused(target)) refusal="no_focus";
+        if(!safe()) refusal="user_active";
+        if(refusal!=null) {
+            if(original!="") draft.Confirm(original);
+            return refusal;
+        }
+        target.Value.SetValue(text);
         for(int i=0;i<16;i++) {
             Thread.Sleep(150);
             var t=Read();
-            if(!Editable(t) || t.Root!=s.Root || api.CompareElements(t.Field,s.Field)==0) break;
-            if(t.Value.CurrentValue!=text) break;
-            if(Focused(t) && Native.Submit(pid,t.Root)) return "posted";
+            if(!safe()) return "input_resumed";
+            if(CheckEditor(s,t,text)!=null) return "editor_changed_after_write";
+            if(direct) {
+                if(!t.CanInvoke || api.CompareElements(s.SendButton,t.SendButton)==0) break;
+                if(t.SendButton.CurrentIsEnabled==0) continue;
+                var send=t.SendButton.GetCurrentPattern(10000) as IUIAutomationInvokePattern;
+                if(send==null) break;
+                if(t.Value.CurrentValue!=text || !safe()) return "editor_changed_after_write";
+                // A provider exception can occur after delivery. Never fall back to Enter.
+                send.Invoke();
+                return "posted";
+            }
+            if(Focused(t) && Native.Submit(pid,t.Root,stamp)) {
+                Thread.Sleep(150);
+                return "posted";
+            }
         }
+        if(!safe()) return "input_resumed";
         return ClearOwned(Ticket.Hash(text)) ? "not_sent_cleared" : "not_sent_preserved";
     }
 }

@@ -326,22 +326,23 @@ def cli(*args):
     return data
 
 
-def adapter(digest, action, ticket, text=''):
+def adapter(digest, action, ticket, text='', *, previous=()):
     if action == 'halt':
         valid = re.fullmatch(r'[A-Za-z0-9+/]{43}=', ticket)
     else:
-        valid = action in ('prepare', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
+        valid = action in ('prepare', 'capability', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
     if not re.fullmatch('[a-f0-9]{64}', digest) or not valid:
         raise ValueError('Invalid adapter or ticket')
     exe = adapter_path(digest)
     with verified(exe, digest):
-        proc = subprocess.run([str(exe), action, ticket], cwd=exe.parent, input=text.encode(),
+        proc = subprocess.run([str(exe), action, ticket, *previous], cwd=exe.parent, input=text.encode(),
                               capture_output=True, timeout=35, creationflags=subprocess.CREATE_NO_WINDOW)
     return proc.stdout.decode('ascii').strip()
 
 
 # Fixed diagnostics only. No editor values, lengths or hashes cross the adapter boundary.
 EDITOR_REFUSALS = {
+    'user_active': '사용자 입력이 감지되어 전송 전에 중단했습니다.',
     'editor_busy': '전송 전에 작업이 시작되어 중단했습니다.',
     'editor_collapsed': '전송 전에 패널이 접혔습니다. 초안 변경 여부는 확인되지 않았습니다.',
     'editor_unavailable': '전송 전에 입력창을 확인할 수 없었습니다.',
@@ -354,6 +355,7 @@ EDITOR_REFUSALS = {
 class Dispatch:
     def __init__(self, digest, invoke=cli, ui=adapter):
         self.digest, self.invoke, self.ui = digest, invoke, ui
+        self.previous = ()
 
     def __call__(self, action, *args):
         if action not in ('run', 'probe'):
@@ -366,7 +368,8 @@ class Dispatch:
         except (OSError, ValueError, subprocess.SubprocessError):
             return dict(state='not_sent', reason='prepare_failed')
         try:
-            stage = self.ui(self.digest, 'probe' if action == 'probe' else 'submit', ticket, text)
+            options = {'previous': self.previous} if self.previous else {}
+            stage = self.ui(self.digest, 'probe' if action == 'probe' else 'submit', ticket, text, **options)
             if stage != 'posted':
                 if stage in EDITOR_REFUSALS or stage in (
                         'not_ready', 'not_empty', 'no_focus', 'not_sent_cleared',
@@ -386,6 +389,13 @@ class Dispatch:
             code = self.ui(self.digest, action, '-')
         except (OSError, ValueError, subprocess.SubprocessError):
             return 'inspection_failed'
+        match = re.fullmatch(r'(activated|expanded) ([0-9]{1,19}) ([0-9]{1,10}) ([0-9]{1,10})', code)
+        if match:
+            code = match[1]
+            if not self.previous:
+                self.previous = match.groups()[1:]
+        if action == 'capability' and code in ('invoke', 'idle_focus', 'unavailable'):
+            return code
         if code in ('active', 'working'):
             return 'busy'
         if (action, code) in (('activate', 'activated'), ('expand', 'expanded')):
@@ -420,6 +430,7 @@ def ready(status, guarded=False):
 
 
 HINTS = {
+    'user_active': '입력 중이라 패널을 열지 않았습니다. 입력이 멈춘 후 확인하세요.',
     'taskbar_only': '작업 표시줄용 창만 보입니다. 시작 메뉴에서 Skydive를 다시 여세요.',
     'panel_collapsed': '펼치기 버튼만 보입니다. Control computer를 펼치세요.',
     'composer_missing': '입력창과 펼치기 버튼을 찾지 못했습니다. Control computer를 열고 앱 버전을 확인하세요.',
@@ -503,7 +514,10 @@ class Session:
                         return refusal
                     attempted.add(reason)
                     outcome = self.invoke.panel(RECOVERY_ACTION[reason])
-                    if outcome not in ('activated', 'expanded'):
+                    if outcome in ('activated', 'expanded'):
+                        # Idle waiting precedes the UI transition and has a separate limit.
+                        deadline = time.monotonic() + 5
+                    else:
                         reason = outcome
             result = dict(status, reason=reason, hint=HINTS.get(reason),
                           blocked=self.pending is not None, can_submit=reason == 'ready',
@@ -525,9 +539,11 @@ class Session:
             return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
         if command in ('status', 'prepare', 'wait'):
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
-            result = dict(self.preflight(command, check), elevated=admin, server_version='1.3.2')
-            if self.guarded and self.invoke.digest == ADAPTER_SHA256:
+            result = dict(self.preflight(command, check), elevated=admin, server_version='1.4.0')
+            if self.guarded and ADAPTER_SHA256 and self.invoke.digest == ADAPTER_SHA256:
                 result['adapter_version'] = ADAPTER_VERSION
+                if result.get('can_submit') and self.invoke.ui is adapter and os.name == 'nt':
+                    result['submission_mode'] = self.invoke.panel('capability')
             return result
         if command.startswith('restore '):
             ticket = command[8:]
@@ -554,6 +570,8 @@ class Session:
                     return dict(state='denied')
             if self.pending is not None:
                 return dict(state='blocked', id=self.pending)
+            if self.guarded:
+                self.invoke.previous = ()
             attempted = set()
             while True:
                 status = self.preflight('submit', check, attempted)
@@ -1008,11 +1026,11 @@ def adapter_checks():
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
 INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
-    'Client.cs': '32811844986836419c63236e84c1758c03b48b7242731a016929449917cde4b1',
-    'Dispatch.cs': '00f30962d32797ce6cf0fa20edd51771ca9dfb62813b529d8aad204d9692b5d1',
+    'Client.cs': 'ad70c103f1f5e97c3b09011b5fc1c291c2372ebad9fdc979495974efc48e35d8',
+    'Dispatch.cs': '1ed3c64fb8ce14b5702354538702569f13241f6f05df349cb73dc33c24168753',
     'Draft.cs': 'a1fb1521c836d956d0b83617457dff6a575f03753bd882e768c708c3a9971fa6',
-    'Focus.cs': 'dedf451905555c65184c8d3c710ab54bf2808583b98d4228685babea743dc121',
-    'Native.cs': '1c613ae850e6b06c08751890ebfbc7ab333d824594ef63633fb43264799ede73',
+    'Focus.cs': '53d19bb3ab2c19ba97c8ebb196f010892a61a616f09c62b70346ed6126753430',
+    'Native.cs': 'f926abe06172df8f1621907f2bdd4ec5d21d3ef64772c3293f7abf5623a06ae6',
     'TaskStore.cs': 'c9346a193ce316484dceda7b3760dd97ceaca6b880d807a508fcdc83ba16cb3b',
     'Ticket.cs': 'bec7c4e9ba25fd0978276b12a8f2626f89da4733b51fa6521aebd91c13cb5d09',
     'build.py': '68d3bc85aaf7f9d35eab403e65e6e4289446ea8ecbac87f4af6a572ab60de877',
@@ -1051,9 +1069,9 @@ class StartupFailure(SystemExit):
 
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
-ADAPTER_VERSION = '1.1.2'
-PACKAGE_SHA256 = 'ab4e07e2ee375ad335acd7537c43f79d6460fcee3c6a647ccb35bec96ba91273'
-ADAPTER_SHA256 = 'e5f663a6b083a7e0194ccc8311983ed74fc0aafbf1e02b106c68638f9fab02fa'
+ADAPTER_VERSION = '1.2.0'
+PACKAGE_SHA256 = None
+ADAPTER_SHA256 = None
 MAX_PACKAGE = 8 * 1024 * 1024
 
 

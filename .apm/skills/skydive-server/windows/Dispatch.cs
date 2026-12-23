@@ -15,6 +15,14 @@ internal interface IActivationManager {
 }
 
 internal static class Dispatch {
+    static string Bookmark(int pid) {
+        IntPtr window=Native.Foreground();
+        int owner=Native.Pid(window);
+        uint? stamp=Native.InputTime();
+        if(window==IntPtr.Zero || owner==0 || owner==pid || !stamp.HasValue) return "";
+        return " "+window.ToInt64()+" "+owner+" "+stamp.Value;
+    }
+
     // No ticket, editor writes or keystrokes in this path.
     static string Panel(string action) {
         Native.SetProcessDpiAwarenessContext((IntPtr)(-4));
@@ -22,24 +30,31 @@ internal static class Dispatch {
         if(pid==0) return "closed";
         if(Native.UIAccess(pid)!=true) return "access_denied";
         if(!Native.HasDesktop()) return "desktop_locked";
+        if((action=="activate" || action=="expand") &&
+           !Focus.WaitIdle(Native.Quiet,System.Threading.Thread.Sleep)) return "user_active";
         var s=new Client(pid).Read();
+        if(action=="capability") return s.Diagnosis!="editable"?"unavailable":(s.CanInvoke?"invoke":"idle_focus");
         // SavedDraft may be visible before the editor. Only an unambiguous idle
         // expand button may be invoked in that case. Never edit from Panel.
         if(s.HasDraft && !(s.State=="idle" && s.Diagnosis=="panel_collapsed"))
             return "draft_present";
         if(action=="inspect") return s.Diagnosis;
         if(action=="activate" && s.Diagnosis=="taskbar_only") {
+            if(!Native.Quiet()) return "user_active";
+            string bookmark=Bookmark(pid);
             uint activated;
             try {
                 ((IActivationManager)new ActivationManager()).ActivateApplication(Native.Package+"!Skydive","",0,out activated);
             } catch(COMException) { return "activation_failed"; }
-            return "activated";
+            return "activated"+bookmark;
         }
         if(action=="expand" && s.Diagnosis=="panel_collapsed") {
             var button=s.OpenButton.GetCurrentPattern(10000) as UIA.IUIAutomationInvokePattern;
             if(button==null) return "cannot_expand";
+            if(!Native.Quiet()) return "user_active";
+            string bookmark=Bookmark(pid);
             button.Invoke();
-            return "expanded";
+            return "expanded"+bookmark;
         }
         return s.Diagnosis;
     }
@@ -49,7 +64,7 @@ internal static class Dispatch {
     }
     static string Run(string action,string id) {
         if(action=="listen" || action=="observe" || action=="meter" || action=="halt") return Activity.Run(action,id);
-        if(action=="inspect" || action=="activate" || action=="expand") return Panel(action);
+        if(action=="capability" || action=="inspect" || action=="activate" || action=="expand") return Panel(action);
         if(action=="prepare") {
             string task=Console.In.ReadToEnd();
             if(String.IsNullOrWhiteSpace(task) || task.Length>800 || task.Trim()!=task ||
@@ -119,17 +134,38 @@ internal static class Dispatch {
             if((action!="submit" && action!="probe") || row!=null) return "denied";
             var text=Console.In.ReadToEnd();
             if(!Owned(t,text)) return "mismatch";
+            if(priorInput.HasValue && Native.InputTime()!=priorInput) return "user_active";
             if(action=="probe" && !client.SeedIfEmpty(marker)) return "not_ready";
-            string stage=client.EnterOnce(text,draft);
+            IntPtr previous=Native.Foreground();
+            int owner=Native.Pid(previous);
+            uint? stamp=Native.InputTime();
+            // The broker may have expanded the panel in an earlier adapter call.
+            if(owner==pid && prior!=IntPtr.Zero) {
+                previous=prior; owner=priorOwner; stamp=priorInput;
+            }
+            string stage;
+            try { stage=client.EnterOnce(text,draft); }
+            finally { Native.ReturnFocus(pid,previous,owner,stamp); }
             if(Focus.RestoreAfterWrite(stage) && draft.Exists)
                 return client.Restore(draft,t.RequestHash)=="restored"?"not_sent_restored":"not_sent_restore_pending";
             return stage;
         }
     }
+    static IntPtr prior;
+    static int priorOwner;
+    static uint? priorInput;
     [MTAThread]
     public static int Main(string[] args) {
         Console.InputEncoding=new UTF8Encoding(false,true);
-        try { Console.WriteLine(Run(args[0],args[1])); return 0; }
+        try {
+            if(args.Length==5) {
+                prior=new IntPtr(long.Parse(args[2]));
+                priorOwner=int.Parse(args[3]);
+                priorInput=uint.Parse(args[4]);
+            }
+            Console.WriteLine(Run(args[0],args[1]));
+            return 0;
+        }
         catch(Exception e) { Console.WriteLine("error_"+e.GetType().Name); return 2; }
     }
 }

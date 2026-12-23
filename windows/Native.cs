@@ -98,8 +98,40 @@ internal static class Native {
         return result;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct LastInput { public uint size, time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput input);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+
+    // Session-wide last input time only. Never record characters or mouse positions.
+    internal static uint? InputTime() {
+        var input=new LastInput {size=8};
+        if(!GetLastInputInfo(ref input)) return null;
+        return input.time;
+    }
+    internal static bool Quiet() {
+        var stamp=InputTime();
+        if(!stamp.HasValue || unchecked(Environment.TickCount-(int)stamp.Value)<3000) return false;
+        foreach(int key in new int[]{1,2,4,16,17,18,91,92})
+            if(GetAsyncKeyState(key)<0) return false;
+        return true;
+    }
+    internal static bool Background(int pid) {
+        IntPtr fg=GetForegroundWindow();
+        return fg!=IntPtr.Zero && Pid(fg)!=pid;
+    }
+
+    // Only return focus if our operation took it and no new input intervened.
+    internal static void ReturnFocus(int pid,IntPtr previous,int owner,uint? stamp) {
+        if(previous==IntPtr.Zero || owner==0 || owner==pid || !stamp.HasValue ||
+           Pid(previous)!=owner || !IsWindowVisible(previous) || IsIconic(previous) ||
+           !IsOfficial(pid) || Pid(GetForegroundWindow())!=pid || InputTime()!=stamp) return;
+        SetForegroundWindow(previous);
+    }
+    internal static IntPtr Foreground() { return GetForegroundWindow(); }
+
     // Never send a global key. Recheck the foreground app and its focused child.
-    internal static bool Submit(int pid, IntPtr root) {
+    internal static bool Submit(int pid, IntPtr root,uint? stamp) {
         int owner;
         var info=new GuiInfo {size=Marshal.SizeOf(typeof(GuiInfo))};
         var fg=GetForegroundWindow();
@@ -107,6 +139,7 @@ internal static class Native {
         if(owner!=pid || fg!=root || !IsOfficial(pid) || !GetGUIThreadInfo(thread,ref info) ||
             info.focus==IntPtr.Zero || Pid(info.focus)!=pid || info.menuOwner!=IntPtr.Zero) return false;
         foreach(int key in new int[]{16,17,18,91,92}) if (GetAsyncKeyState(key)<0) return false;
+        if(!stamp.HasValue || InputTime()!=stamp || !Quiet()) return false;
         if(!PostMessage(info.focus,0x100,(IntPtr)13,(IntPtr)0x001C0001)) return false;
         PostMessage(info.focus,0x101,(IntPtr)13,(IntPtr)0xC01C0001L);
         return true;

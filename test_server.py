@@ -59,10 +59,11 @@ class Tests(unittest.TestCase):
                 self.assertEqual(result['state'], 'not_sent')
                 self.assertIsNone(session.pending)
 
+    @patch.object(s, 'ADAPTER_SHA256', '2'*64)
     def test_status_identifies_pinned_adapter(self):
-        session = s.Session({}, s.Dispatch(s.ADAPTER_SHA256, self.fake))
+        session = s.Session({}, s.Dispatch(s.ADAPTER_SHA256, self.fake, lambda *args: 'invoke'))
         status = session.handle('status')
-        self.assertEqual(status['server_version'], '1.3.2')
+        self.assertEqual(status['server_version'], '1.4.0')
         self.assertEqual(status['adapter_version'], s.ADAPTER_VERSION)
         session.invoke.digest = 'local-build'
         self.assertNotIn('adapter_version', session.handle('status'))
