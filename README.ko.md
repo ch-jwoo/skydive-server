@@ -37,13 +37,13 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## 보호 어댑터 최초 설치
 
-서버 1.3.0은 [Windows CI 실행 51388498148](https://github.com/ch-jwoo/skydive-server/actions/runs/51388498148)에서 검토한 어댑터 1.1.0(프로토콜 2)을 사용합니다. 승인된 배포본이나 CI 아티팩트 안의 `skydive-adapter-1.1.0-win-x64-net48.zip`을 그대로 저장합니다. 실행기는 ZIP과 실행 파일을 각각 소스에 고정한 해시와 대조합니다.
+서버 1.3.1은 [Windows CI 실행 51389523734](https://github.com/ch-jwoo/skydive-server/actions/runs/51389523734)에서 검토한 어댑터 1.1.1(프로토콜 2)을 사용합니다. 승인된 배포본이나 CI 아티팩트 안의 `skydive-adapter-1.1.1-win-x64-net48.zip`을 그대로 저장합니다. 실행기는 ZIP과 실행 파일을 각각 소스에 고정한 해시와 대조합니다.
 
 Windows PowerShell에서 검토한 스킬 폴더로 이동해 먼저 `status`를 확인합니다. 오프라인이고 기존 작업과 앞선 시작 시도가 없을 때 다음 명령으로 설치와 시작을 한 번에 처리합니다. Windows UAC는 사용자가 직접 승인합니다.
 
 ```powershell
 $py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.0-win-x64-net48.zip'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.1-win-x64-net48.zip'
 & $py -I ./skydive_server.py start --install-from $zip
 ```
 

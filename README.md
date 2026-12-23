@@ -46,13 +46,13 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## Install the guarded adapter once
 
-Server 1.3.0 pins adapter 1.1.0 (protocol 2) from [Windows CI run 51388498148](https://github.com/ch-jwoo/skydive-server/actions/runs/51388498148). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.1.0-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
+Server 1.3.1 pins adapter 1.1.1 (protocol 2) from [Windows CI run 51389523734](https://github.com/ch-jwoo/skydive-server/actions/runs/51389523734). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.1.1-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
 
 From the reviewed Windows skill directory in PowerShell, check `status` first. If offline, with no outstanding work or previous launch attempt, install and start in one command. Approve UAC yourself.
 
 ```powershell
 $py = Join-Path (uv tool dir) 'apm-cli/Scripts/python.exe'
-$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.0-win-x64-net48.zip'
+$zip = Join-Path $HOME 'Downloads/skydive-adapter-1.1.1-win-x64-net48.zip'
 & $py -I ./skydive_server.py start --install-from $zip
 ```
 
