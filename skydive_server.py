@@ -510,7 +510,10 @@ class Session:
             return dict(state='jobs', names=sorted(self.tasks), dynamic=True)
         if command in ('status', 'prepare', 'wait'):
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
-            return dict(self.preflight(command, check), elevated=admin)
+            result = dict(self.preflight(command, check), elevated=admin, server_version='1.3.0')
+            if self.guarded and self.invoke.digest == ADAPTER_SHA256:
+                result['adapter_version'] = ADAPTER_VERSION
+            return result
         if command.startswith('restore '):
             ticket = command[8:]
             if not self.guarded or not re.fullmatch('ZK[0-9]{6}', ticket):
@@ -1034,8 +1037,8 @@ class StartupFailure(SystemExit):
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
 ADAPTER_VERSION = '1.1.0'
-PACKAGE_SHA256 = None
-ADAPTER_SHA256 = None
+PACKAGE_SHA256 = 'cb9f23f1f254795af426ef832883c8c24295ae1190bec8f150a21cbcb347dd10'
+ADAPTER_SHA256 = '85b3ba0ecb256b30ee94e2ca9d8eb5559f4e648b490fe9b6aa2acb53c031dd30'
 MAX_PACKAGE = 8 * 1024 * 1024
 
 

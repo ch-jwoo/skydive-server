@@ -46,7 +46,7 @@ ls ~/.agents/skills/skydive-server/SKILL.md ~/.claude/skills/skydive-server/SKIL
 
 ## Install the guarded adapter once
 
-This development revision requires adapter 1.1.0 (protocol 2). The reviewed ZIP and executable hashes are pending. Until they are pinned, installation stops with `adapter_unpinned`. Once available, save the matching reviewed ZIP locally without extracting it.
+Server 1.3.0 pins adapter 1.1.0 (protocol 2) from [Windows CI run 51388498148](https://github.com/ch-jwoo/skydive-server/actions/runs/51388498148). From the approved distribution or the CI artifact, save the inner `skydive-adapter-1.1.0-win-x64-net48.zip` unchanged. The launcher verifies both the ZIP and executable against the reviewed source pins.
 
 From the reviewed Windows skill directory in PowerShell, check `status` first. If offline, with no outstanding work or previous launch attempt, install and start in one command. Approve UAC yourself.
 
