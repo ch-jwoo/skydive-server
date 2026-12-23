@@ -137,7 +137,7 @@ class ActivityTests(unittest.TestCase):
 
     def test_bounded_log(self):
         with TemporaryDirectory() as tmp:
-            log = s.ActivityLog(Path(tmp))
+            log = s.ActivityLog(Path(tmp).resolve())
             log.limit = 512
             for _ in range(100):
                 log('busy')

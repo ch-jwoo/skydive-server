@@ -231,7 +231,7 @@ class Tests(unittest.TestCase):
     @patch.object(s, 'request', return_value={'state':'queue'})
     def test_start(self, request, port):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch:
-            path = Path(tmp)/'key'
+            path = Path(tmp).resolve()/'key'
             launch.side_effect = lambda discard, idle, activity, package, local: path.write_bytes(secrets.token_bytes(32))
             self.assertEqual(s.start(path), 'started')
             self.assertEqual(s.start(path), 'already_running')
@@ -280,7 +280,7 @@ class Tests(unittest.TestCase):
     def test_start_recovery(self):
         with TemporaryDirectory() as tmp, patch.object(s, 'elevate') as launch, patch.object(
                 s, 'request') as probe, patch.object(s, 'available_port') as port:
-            path = Path(tmp)/'session'
+            path = Path(tmp).resolve()/'session'
             old = secrets.token_bytes(32)
             path.write_bytes(old)
             with s.startup_lock(path), self.assertRaisesRegex(SystemExit, 'in progress'):
@@ -305,7 +305,7 @@ class Tests(unittest.TestCase):
     def test_replace_after_binding(self):
         with TemporaryDirectory() as tmp, patch.object(s, 'Server') as server, patch.object(
                 s, 'write_key', side_effect=lambda p,k: p.write_bytes(k)):
-            path = Path(tmp)/'session'
+            path = Path(tmp).resolve()/'session'
             old = secrets.token_bytes(32)
             path.write_bytes(old)
             server.side_effect = OSError()

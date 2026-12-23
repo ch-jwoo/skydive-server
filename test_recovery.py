@@ -24,7 +24,7 @@ class RecoveryTests(unittest.TestCase):
     def test_key_publication(self):
         with TemporaryDirectory() as folder, patch.object(s, 'available_port'), patch.object(
                 s, 'elevate') as launch, patch.object(s, 'request') as request:
-            path = Path(folder)/'session'
+            path = Path(folder).resolve()/'session'
             old, fresh = b'a'*32, b'b'*32
             path.write_bytes(old)
             def queue(key, cmd):
