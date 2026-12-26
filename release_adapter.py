@@ -1,4 +1,5 @@
 """Build a review candidate. Never update launcher pins or publish from this script."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -31,8 +32,11 @@ def package_adapter(folder, binary, digest):
 
 
 def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--sdk-dir', type=Path, help='Absolute folder containing Microsoft x64 TlbImp 4.8.3928.0')
+    args = parser.parse_args()
     server.check_adapter_host()
-    digest = server.build_digest()
+    digest = server.build_digest(args.sdk_dir)
     exe = server.adapter_path(digest)
     with server.verified(exe, digest):
         package, checksum = package_adapter(ROOT/'dist', exe.read_bytes(), digest)

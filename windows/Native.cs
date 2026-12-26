@@ -116,6 +116,11 @@ internal static class Native {
             if(GetAsyncKeyState(key)<0) return false;
         return true;
     }
+    // Compare handles locally. No window identity leaves the adapter.
+    internal static IntPtr KeyboardFocus() {
+        var info=new GuiInfo {size=Marshal.SizeOf(typeof(GuiInfo))};
+        return GetGUIThreadInfo(0,ref info) ? info.focus : IntPtr.Zero;
+    }
     internal static bool Background(int pid) {
         IntPtr fg=GetForegroundWindow();
         return fg!=IntPtr.Zero && Pid(fg)!=pid;

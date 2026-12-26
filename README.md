@@ -64,6 +64,8 @@ Subsequent offline launches use plain `start` from Windows or WSL under the same
 
 Only `start --build-local` opts into building verified sources for that launch with the .NET Framework 4.8 SDK, x64 TlbImp and Framework64 C# compiler. Use a trusted local checkout. A developer build never changes the release pins.
 
+For an isolated review build, `python -B release_adapter.py --sdk-dir "C:\review\sdk\x64"` accepts an absolute directory containing Microsoft .NET Framework 4.8 SDK x64 `TlbImp.exe` 4.8.3928.0. Verify its Microsoft signature first. The builder checks the file against the SHA-256 in `windows/build.py` and stages only that file. The option does not change the SDK lookup for `start --build-local` or authorize installation.
+
 1. Review the source, adapter version, protocol and pinned inputs. Run the checks workflow manually at that revision. Windows runs `python -B release_adapter.py` and must build successfully. Retrieve the inner ZIP from the commit-specific artifact. CI only stages a candidate.
 2. Verify the run, commit, compiler environment, manifest, licenses and both SHA-256 values independently. Review the actual binary. Pin that ZIP and executable as `PACKAGE_SHA256` and `ADAPTER_SHA256` in `skydive_server.py`. Run `python -B test_package.py --refresh` and `python -B -m unittest discover`. Test installation on a clean Windows x64 host without the SDK. Publish only the exact reviewed ZIP with the approved source release. Rebuilds can produce different bytes.
 3. Review the final revision and file hashes separately in agent-global-config before changing its checkout pins. Keep binary files and downloads out of APM and normal sync.
@@ -131,6 +133,14 @@ Run `python -B test_server.py` for mock and loopback tests. Windows also tests l
 Project code is MIT licensed. Native.cs, Ticket.cs, TaskStore.cs and the adapted Client.cs derive from [Wangnov/skydive-cli v0.3.0](https://github.com/Wangnov/skydive-cli/tree/e05e76bd8ad1e4aeedc973cbb2748b1545a4ad5f/windows). Retain [the upstream MIT notice](windows/LICENSE.Wangnov) when redistributing. This repository contains no Skydive application or CLI binaries.
 
 [GitHub Actions](.github/workflows/checks.yml) tests Windows and Linux and scans Git history with a pinned Gitleaks release on pushes and pull requests.
+
+## Inspect UI Automation without submitting
+
+Use a separately approved, reviewed 1.3.1 server and adapter together. Release hashes still select 1.2.0. An older broker may return `denied`. A new broker with the old adapter returns `legacy_adapter`. Stop on denial.
+
+Once approved, run `sh ./wsl-client.sh diagnose` in WSL. This reads the current panel without activating, expanding, editing, invoking or creating a ticket. Inspect `before.editor`, `value_pattern`, `hidden_edits` and `other_edit`. Partial button matches appear in `id_only` and `name_only`. Check `send`, `enabled`, `invoke` and the normal predicate `direct`. The two scans are non-atomic. Pattern availability cannot establish successful writing or submission.
+
+Stop on input, changed or unknown focus, denial, timeout or disconnect. Sampling about every 15 ms can miss brief transitions. Concurrent typing is unverified. Value comparison and replacement are non-atomic so `diagnose-write` is disabled. Do not use the 1.3.0 prototype. Never retry, delete or submit with uncertain work. Even the simulated atomic provider records `skydive-server.diagnostic-pending` beside the session before any attempt. Keep it until the server is offline and the user explicitly confirms the editor and outstanding work have been checked. There is no automatic reset.
 
 ## Working with an existing draft
 

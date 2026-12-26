@@ -55,6 +55,8 @@ $zip = Join-Path $HOME 'Downloads/skydive-adapter-1.2.0-win-x64-net48.zip'
 
 신뢰하는 로컬 소스에서 `start --build-local`을 명시한 경우에만 해당 실행을 위해 검증한 소스를 빌드합니다. .NET Framework 4.8 SDK의 x64 TlbImp와 Framework64 C# 컴파일러가 필요합니다. 로컬 빌드는 릴리스 고정 해시를 변경하지 않습니다.
 
+별도 검토용 빌드에는 `python -B release_adapter.py --sdk-dir "C:\review\sdk\x64"`로 Microsoft .NET Framework 4.8 SDK x64 `TlbImp.exe` 4.8.3928.0이 있는 절대 경로를 지정할 수 있습니다. 먼저 Microsoft 서명을 확인하세요. 빌드는 `windows/build.py`에 고정된 SHA-256을 대조한 후 해당 파일만 복사합니다. 이 옵션은 `start --build-local`의 SDK 탐색 경로나 설치 승인 절차를 변경하지 않습니다.
+
 1. 소스, 어댑터 버전과 프로토콜, 고정 입력을 검토한 커밋에서 checks 워크플로를 수동 실행합니다. Windows의 `python -B release_adapter.py` 빌드가 성공해야 합니다. 커밋별 CI 아티팩트 안의 ZIP이 검토 후보입니다. 자동 게시는 없습니다.
 2. 실행 기록과 커밋, 컴파일 환경, 매니페스트, 라이선스, 바이너리와 두 SHA-256을 독립적으로 검토합니다. 해당 ZIP과 실행 파일의 해시를 `skydive_server.py`의 `PACKAGE_SHA256`, `ADAPTER_SHA256`에 고정합니다. `python -B test_package.py --refresh`와 `python -B -m unittest discover`를 실행하고 SDK 없는 Windows x64에서 설치를 검증합니다. 재빌드 결과가 달라질 수 있으므로 승인한 소스와 함께 검토한 ZIP 원본만 게시합니다.
 3. agent-global-config의 고정 커밋과 파일 해시는 최종 소스를 별도 검토한 뒤 갱신합니다. APM과 일반 동기화에 바이너리나 다운로드를 추가하지 않습니다.
@@ -170,6 +172,14 @@ guarded=true에서 표준 입력은 UTF-8 한 줄을 받습니다. WSL에서는 
 - `status`는 화면을 바꾸지 않습니다. `reason`과 한국어 `hint`를 확인하세요. `composer_missing`은 입력창을 찾지 못한 상태이고 `unrecognized_editor`는 다른 입력란만 보인다는 뜻입니다. UI 변경 여부는 별도로 확인해야 합니다.
 - 인수 없는 `prepare`는 제출 없이 복구만 시도합니다. `wait`는 화면을 조작하지 않고 기다립니다. 둘 다 `can_submit=true`일 때만 종료 코드 0입니다. 재확인 시간은 약 5초이며 개별 호출 시간과 `wait`의 서버 사용 중 대기(최대 5초)는 별도입니다. 외부 skydive.exe의 동명 명령과 용도가 다릅니다.
 - `not_ready`와 `submitted=false`이면 해당 요청은 전달되지 않았습니다. 연결 단절이나 미확정 상태에서는 재제출하지 마세요. `legacy_server`이면 기존 작업과 다른 세션을 확인하고 모두 끝난 뒤 이전 서버를 종료하고 업데이트된 패키지에서 시작하세요.
+
+## 전송하지 않고 UI Automation 확인하기
+
+독립 검토와 별도 승인을 거친 1.3.1 후보 서버와 어댑터를 함께 사용해야 합니다. 배포 해시는 1.2.0 그대로입니다. 구 서버는 `denied`, 새 서버와 구 어댑터 조합은 `legacy_adapter`를 반환할 수 있습니다. 거부 시 중단하세요.
+
+승인 후 WSL에서 `sh ./wsl-client.sh diagnose`로 현재 패널만 읽습니다. 창 활성화, 패널 확장, 입력, 전송, 티켓 생성은 하지 않습니다. `before`의 `editor`, `value_pattern`, `hidden_edits`, `other_edit`로 편집기 노출과 필터 결과를 확인하세요. `id_only`, `name_only`는 부분 일치 수이고 `send`, `enabled`, `invoke`, `direct`는 현재 버튼과 일반 전송 조건입니다. 두 탐색은 원자적이지 않으며 패턴 노출만으로 쓰기나 전송 성공을 입증할 수 없습니다.
+
+입력 감지, 포커스 변경 또는 확인 불가, 거부, 시간 초과, 연결 단절 시 즉시 중단하세요. 약 15ms 간격의 표본은 짧은 전환을 놓칠 수 있습니다. 동시 타이핑 보존은 검증되지 않았습니다. 값 비교와 변경을 원자적으로 수행할 수 없어 `diagnose-write`는 비활성화했습니다. 1.3.0 시험본은 사용하지 마세요. 미확인 작업이 있으면 재시도, 삭제, 제출을 중단하세요. 테스트용 원자적 처리 모형도 시도 전에 세션 옆에 `skydive-server.diagnostic-pending`을 남깁니다. 서버가 완전히 종료된 후 사용자가 편집기와 대기 작업을 직접 확인하고 명시적으로 승인할 때까지 이 파일을 보존하세요. 자동 해제는 없습니다.
 
 ## 초안이 있는 경우
 

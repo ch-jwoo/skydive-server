@@ -326,11 +326,14 @@ def cli(*args):
     return data
 
 
+DIAGNOSTICS = ('diagnose', 'diagnose-write')
+
+
 def adapter(digest, action, ticket, text='', *, previous=()):
     if action == 'halt':
         valid = re.fullmatch(r'[A-Za-z0-9+/]{43}=', ticket)
     else:
-        valid = action in ('prepare', 'capability', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
+        valid = action in ('diagnose', 'prepare', 'capability', 'inspect', 'activate', 'expand', 'observe', 'meter') or re.fullmatch('ZK[0-9]{6}', ticket)
     if not re.fullmatch('[a-f0-9]{64}', digest) or not valid:
         raise ValueError('Invalid adapter or ticket')
     exe = adapter_path(digest)
@@ -350,6 +353,32 @@ EDITOR_REFUSALS = {
     'draft_text_changed': '같은 입력창의 텍스트가 변경되어 전송하지 않았습니다.',
     'draft_changed': '이전 어댑터에서 입력창 또는 텍스트 변경을 감지했습니다.',
 }
+
+
+def valid_diagnostic(data):
+    # Strict boundary: a malformed provider response must not leak UI strings.
+    flags = {'foreground_changed', 'focus_changed', 'focus_unknown', 'input_changed'}
+    if set(data) != flags | {'before', 'reason'} or any(type(data[k]) is not bool for k in flags):
+        return False
+    if data['reason'] not in ('observed', 'incomplete_tree', 'input_resumed', 'focus_unstable'):
+        return False
+    counts = {'hidden_edits', 'hidden_buttons', 'other_buttons', 'id_only', 'name_only'}
+    bits = {'editor', 'value_pattern', 'editor_enabled', 'other_edit', 'send',
+            'writable', 'draft', 'expand', 'invoke', 'enabled', 'same_root', 'multiple',
+            'direct', 'background', 'focused'}
+    frame = data['before']
+    if frame is not None:
+        if not isinstance(frame, dict) or set(frame) != counts | bits | {'diagnosis'}:
+            return False
+        if any(type(frame[k]) is not int or frame[k] < 0 for k in counts):
+            return False
+        if any(type(frame[k]) is not bool for k in bits):
+            return False
+        if frame['diagnosis'] not in (None, 'closed', 'working', 'active', 'setup_required',
+                'access_denied', 'incomplete_tree', 'ambiguous_controls', 'readonly', 'editable',
+                'unrecognized_editor', 'panel_collapsed', 'taskbar_only', 'window_missing', 'composer_missing'):
+            return False
+    return True
 
 
 class Dispatch:
@@ -401,6 +430,27 @@ class Dispatch:
         if (action, code) in (('activate', 'activated'), ('expand', 'expanded')):
             return code
         return code if code in HINTS else 'inspection_failed'
+
+    # UIA ValuePattern offers no atomic compare-and-set. Neither RPC flags
+    # nor adapter output can opt a production broker into a write.
+    atomic_probe = None
+
+    def diagnose(self):
+        try:
+            raw = self.ui(self.digest, 'diagnose', '-')
+            if raw in ('closed', 'desktop_locked', 'access_denied', 'inspection_failed'):
+                return dict(state='refused', reason=raw)
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not valid_diagnostic(data):
+                raise ValueError
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return dict(state='unconfirmed', reason='diagnostic_error')
+        if data['input_changed']:
+            data['reason'] = 'input_resumed'
+        elif data['foreground_changed'] or data['focus_changed'] or data['focus_unknown']:
+            data['reason'] = 'focus_unstable'
+        ok = data['reason'] == 'observed' and data['before'] is not None
+        return dict(state='diagnostic' if ok else 'refused', **data)
 
     def progress(self, ticket):
         try:
@@ -485,8 +535,28 @@ def diagnosis(status, guarded):
     return 'inspect'
 
 
+def diagnostic_marker(path):
+    return path.with_suffix('.diagnostic-pending')
+
+
+def check_diagnostic_marker(path):
+    # Inaccessible and partial records fail closed too. Never clear this
+    # record on process exit, startup, ticket polling, timeout or disconnect.
+    try:
+        diagnostic_marker(path).lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    raise StartupFailure('diagnostic_pending', 'Manual review required before restarting.')
+
+
 class Session:
-    def __init__(self, tasks, invoke=cli):
+    def __init__(self, tasks, invoke=cli, *, session_path=None):
+        self.session_path = session_path
+        self.diagnostic_pending = False
+        if session_path is not None:
+            check_diagnostic_marker(session_path)
         self.tasks = dict(tasks)
         self.invoke = invoke
         self.guarded = isinstance(invoke, Dispatch)
@@ -531,7 +601,47 @@ class Session:
             if check and (refusal := check()):
                 return refusal
 
+    def diagnostic_write(self, check):
+        # Reserved for an atomic provider. No current Windows adapter has
+        # this capability. Even an apparent success requires human review.
+        probe = self.invoke.atomic_probe
+        if probe is None or self.session_path is None:
+            return dict(state='refused', reason='write_disabled')
+        status = self.invoke('status')
+        if (not ready(status) or status.get('state') != 'idle' or
+                status.get('composer') is not True or status.get('ui_access') is not True):
+            return dict(state='refused', reason=diagnosis(status, False))
+        if check and (refusal := check()):
+            return refusal
+        self.diagnostic_pending = True
+        self.pending = ''
+        try:
+            with diagnostic_marker(self.session_path).open('xb') as record:
+                record.write(b'review-required-v1\n')
+                record.flush()
+                os.fsync(record.fileno())
+            if not self.stopping and not (check and check()):
+                probe()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return dict(state='blocked', reason='diagnostic_pending', cleanup_unconfirmed=True)
+
     def handle(self, command, *, wait_ready=None, before_send=None, check=None):
+        if self.diagnostic_pending and command not in ('stop', 'list'):
+            return dict(state='blocked', reason='diagnostic_pending', blocked=True,
+                        can_submit=False, submitted=False, cleanup_unconfirmed=True)
+        if command in DIAGNOSTICS:
+            if not self.guarded:
+                return dict(state='unsupported', reason='adapter_missing')
+            if self.pending is not None:
+                return dict(state='blocked')
+            if self.invoke.digest == LEGACY_ADAPTER:
+                return dict(state='unsupported', reason='legacy_adapter')
+            if command == 'diagnose-write':
+                return self.diagnostic_write(check)
+            if check and (refusal := check()):
+                return refusal
+            return self.invoke.diagnose()
         if command == 'stop':
             self.stopping = True
             return dict(state='stopping')
@@ -541,7 +651,7 @@ class Session:
             admin = bool(ctypes.windll.shell32.IsUserAnAdmin()) if os.name == 'nt' else False
             result = dict(self.preflight(command, check), elevated=admin, server_version='1.4.0')
             if self.guarded and ADAPTER_SHA256 and self.invoke.digest == ADAPTER_SHA256:
-                result['adapter_version'] = ADAPTER_VERSION
+                result['adapter_version'] = adapter_version(self.invoke.digest)
                 if result.get('can_submit') and self.invoke.ui is adapter and os.name == 'nt':
                     result['submission_mode'] = self.invoke.panel('capability')
             return result
@@ -692,6 +802,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.waiting = deque()
         self.active = None
         self.running_job = False
+        self.diagnostic_write = False
         self.admission = threading.BoundedSemaphore(MAX_WAITING + 8)
         super().__init__(address, Handler)
 
@@ -721,7 +832,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
     def queue_info(self):
         return dict(running=self.running_job, queued=len(self.waiting), capacity=MAX_WAITING,
-                    accepting=not self.session.stopping and len(self.waiting)<MAX_WAITING
+                    accepting=not self.session.stopping and not self.diagnostic_write and len(self.waiting)<MAX_WAITING
                     and (self.running_job or self.session.pending is None))
 
     def dispatch(self, command, sock):
@@ -745,6 +856,8 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                             guarded=self.session.guarded, **self.queue_info())
             if not is_job and (self.active or self.waiting):
                 return dict(state='busy', **self.queue_info())
+            if is_job and self.diagnostic_write:
+                return dict(state='busy', submitted=False, **self.queue_info())
             if is_job and len(self.waiting) >= MAX_WAITING:
                 return dict(state='queue_full', submitted=False)
             token = secrets.token_hex(12)
@@ -761,6 +874,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                     return refusal
                 self.active = token
                 self.running_job = is_job
+                self.diagnostic_write = command == 'diagnose-write'
             finally:
                 self.waiting.remove(token)
                 self.changed.notify_all()
@@ -816,6 +930,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
                 if is_job or command.startswith('restore '):
                     self.last_activity = time.monotonic()
                 self.active = None
+                self.diagnostic_write = False
                 self.running_job = False
                 self.changed.notify_all()
 
@@ -982,7 +1097,8 @@ def lifecycle_log(path, idle, *, watch=False):
 def serve(path, background=False, digest=None, discard=None, idle=0, activity=(180, 5)):
     key = secrets.token_bytes(32)
     invoke = Dispatch(digest) if digest else cli
-    with Server(Session({'check': CHECK}, invoke), key) as server:
+    with Server(Session({'check': CHECK}, invoke, session_path=path), key) as server:
+        check_diagnostic_marker(path)
         # Binding succeeded. Only an explicit background launch can replace a stale key.
         if background and path.exists():
             check_session_file(path)
@@ -1024,7 +1140,7 @@ def adapter_checks():
 
 
 # Bind build inputs to this release. Compile the verified snapshot, not the checkout.
-INPUTS = {
+RELEASE_120_INPUTS = {
     'Activity.cs': '3204734e41f9d4d5a460e24f9d95ba457cfefaceada0c8217284273741263e44',
     'Client.cs': 'ad70c103f1f5e97c3b09011b5fc1c291c2372ebad9fdc979495974efc48e35d8',
     'Dispatch.cs': '1ed3c64fb8ce14b5702354538702569f13241f6f05df349cb73dc33c24168753',
@@ -1037,6 +1153,17 @@ INPUTS = {
 }
 
 
+# Keep the reviewed 1.2.0 archive usable until the diagnostic build is reviewed.
+LEGACY_ADAPTER = '878f52540820aa81d02676af2755ace1d3f2876c155467b2246fe19145b50216'
+INPUTS = {
+    **RELEASE_120_INPUTS,
+    'Diagnostics.cs': '2a2e08a9dceaa7ca3ae2115081e0866e3bde4b064260bfdde4243bdd9454a6b6',
+    'Dispatch.cs': '1aea7ba75f9a4dcb28d4df29d45d7448513c191a1554b94e960cdb403397f47a',
+    'Native.cs': 'd329b8450f1357d46e3da5dda55e00781c4a130d27b0c028dd94f6c879cb9405',
+    'build.py': '748d949fe4f4f4b738d037afea1ff5ea1e745e7cd3f770f9b994a708192e11c9',
+}
+
+
 def snapshot(src, dst):
     for name, expected in INPUTS.items():
         data = (src/name).read_bytes()
@@ -1045,15 +1172,18 @@ def snapshot(src, dst):
         (dst/name).write_bytes(data)
 
 
-def build_adapter(src):
+def build_adapter(src, sdk_dir=None):
     import tempfile
     with tempfile.TemporaryDirectory() as folder:
         snapshot(src, Path(folder))
-        return subprocess.check_output([sys.executable, '-I', str(Path(folder)/'build.py')], timeout=60)
+        args = [sys.executable, '-I', str(Path(folder)/'build.py')]
+        if sdk_dir is not None:
+            args.extend(['--sdk-dir', str(sdk_dir)])
+        return subprocess.check_output(args, timeout=60)
 
 
-def build_digest():
-    output = build_adapter(Path(__file__).resolve().parent/'windows')
+def build_digest(sdk_dir=None):
+    output = build_adapter(Path(__file__).resolve().parent/'windows', sdk_dir)
     digest = output.strip().rpartition(b'\n')[2].decode('ascii')
     if not re.fullmatch('[a-f0-9]{64}', digest):
         raise ValueError('Invalid build digest')
@@ -1069,15 +1199,20 @@ class StartupFailure(SystemExit):
 
 # Release maintainers pin BOTH values here after reviewing a Windows CI candidate.
 # No trust input from the archive, environment, download site or mutable cache.
-ADAPTER_VERSION = '1.2.0'
+ADAPTER_VERSION = '1.3.1'
 PACKAGE_SHA256 = '635854911472dcf277b5ffc6afd95653f18620546f4ac64d4293941e625687a7'
 ADAPTER_SHA256 = '878f52540820aa81d02676af2755ace1d3f2876c155467b2246fe19145b50216'
 MAX_PACKAGE = 8 * 1024 * 1024
 
 
+def adapter_version(digest):
+    return '1.2.0' if digest == LEGACY_ADAPTER else ADAPTER_VERSION
+
+
 def adapter_manifest(digest):
-    return dict(version=ADAPTER_VERSION, protocol=2, target='win-x64-net48',
-                sha256=digest, inputs=INPUTS, cli_sha256=SHA256)
+    return dict(version=adapter_version(digest), protocol=2, target='win-x64-net48',
+                sha256=digest, inputs=RELEASE_120_INPUTS if digest == LEGACY_ADAPTER else INPUTS,
+                cli_sha256=SHA256)
 
 
 def adapter_path(digest):
@@ -1237,6 +1372,7 @@ def start(path, discard=None, idle=0, activity=(180, 5), package=None, local=Fal
                 if reply.get('state') != 'queue' or discard:
                     raise SystemExit('Existing session. Check status before recovery.')
                 return 'already_running'
+        check_diagnostic_marker(path)
         available_port()
         print('Local session key holders can request desktop actions.', file=sys.stderr)
         elevate(discard, idle, activity, package, local)
@@ -1265,7 +1401,7 @@ def read_task(stream):
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('action', choices=['install-adapter', 'start', 'stop', 'queue', 'background', 'serve', 'status', 'prepare', 'wait', 'list', 'run', 'submit', 'result', 'restore'])
+    parser.add_argument('action', choices=[*DIAGNOSTICS, 'install-adapter', 'start', 'stop', 'queue', 'background', 'serve', 'status', 'prepare', 'wait', 'list', 'run', 'submit', 'result', 'restore'])
     parser.add_argument('name', nargs='?')
     parser.add_argument('--stdin', action='store_true')
     parser.add_argument('--idle-seconds', type=int, default=0,
@@ -1332,6 +1468,10 @@ def probe_denied(stage):
 
 
 def client(path, args):
+    if args.action == 'diagnose-write':
+        # Also protect callers using this client with an older broker.
+        print(json.dumps(dict(state='refused', reason='write_disabled')))
+        return 2
     probe = args.action in ('status', 'list')
     startup = None
     if args.action in ('start', 'install-adapter'):
@@ -1339,7 +1479,7 @@ def client(path, args):
             package = getattr(args, 'install_from', None)
             if args.action == 'install-adapter':
                 digest = resolve_adapter(package)
-                print(json.dumps(dict(state='installed', version=ADAPTER_VERSION, sha256=digest)))
+                print(json.dumps(dict(state='installed', version=adapter_version(digest), sha256=digest)))
                 return 0
             startup = start(path, args.discard, args.idle_seconds, getattr(args, 'activity', (180, 5)),
                             package, getattr(args, 'build_local', False))
@@ -1408,6 +1548,8 @@ def client(path, args):
             time.sleep(0.1)
         raise SystemExit('Stop unconfirmed')
     print(json.dumps(response, ensure_ascii=False))
+    if args.action in DIAGNOSTICS:
+        return 0 if response.get('state') == 'diagnostic' else 2
     if args.action in ('prepare', 'wait'):
         return 0 if response.get('can_submit') is True else 2
     if args.action == 'restore':

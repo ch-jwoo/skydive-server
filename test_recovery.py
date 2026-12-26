@@ -86,12 +86,26 @@ class RecoveryTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             s.subprocess.run([csc, '/nologo', '/codepage:65001', '/platform:x64',
                               '/r:System.Security.dll', '/r:System.Web.Extensions.dll',
-                              '/out:editor.exe', base/'EditorTests.cs',
+                              '/out:editor.exe', base/'EditorTests.cs', base/'DiagnosticTests.cs',
                               *(base/'windows'/name for name in
-                                ('Client.cs', 'Focus.cs', 'Draft.cs', 'Ticket.cs', 'TaskStore.cs'))],
+                                ('Client.cs', 'Diagnostics.cs', 'Focus.cs', 'Draft.cs', 'Ticket.cs', 'TaskStore.cs'))],
                              cwd=tmp, check=True)
             outcome = s.subprocess.check_output([Path(tmp)/'editor.exe'], cwd=tmp)
-            self.assertEqual(outcome.strip(), b'idle_posts=1 background_invokes=1 background_focus=0 resumed_writes=0 uncertain_retries=0')
+            visible, collapsed, moved, active, unknown, summary = outcome.splitlines()
+            def read(frame):
+                return s.Dispatch('fixture', ui=lambda *args: frame.decode('ascii')).diagnose()
+            report = read(visible)
+            self.assertEqual(report['state'], 'diagnostic')
+            self.assertTrue(report['before']['direct'])
+            self.assertTrue(report['before']['draft'])
+            self.assertNotIn(b'previous draft', outcome)
+            self.assertEqual(read(collapsed)['before']['hidden_edits'], 1)
+            self.assertEqual(read(collapsed)['before']['diagnosis'], 'panel_collapsed')
+            for data, reason in ((moved, 'focus_unstable'), (active, 'input_resumed'),
+                                 (unknown, 'focus_unstable')):
+                self.assertEqual(read(data)['state'], 'refused')
+                self.assertEqual(read(data)['reason'], reason)
+            self.assertEqual(summary, b'idle_posts=1 background_invokes=1 background_focus=0 resumed_writes=0 uncertain_retries=0')
 
     def test_wait_observes_prepare_opens(self):
         for mode in ('wait', 'prepare'):

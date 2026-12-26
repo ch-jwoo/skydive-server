@@ -63,6 +63,8 @@ internal static class Dispatch {
         return !String.IsNullOrEmpty(text) && Ticket.Hash(text)==t.RequestHash;
     }
     static string Run(string action,string id) {
+        if(action=="diagnose-write") return "write_disabled";
+        if(action=="diagnose") return Diagnostics.Read();
         if(action=="listen" || action=="observe" || action=="meter" || action=="halt") return Activity.Run(action,id);
         if(action=="capability" || action=="inspect" || action=="activate" || action=="expand") return Panel(action);
         if(action=="prepare") {

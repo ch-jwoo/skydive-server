@@ -40,7 +40,11 @@ namespace UIA {
     internal class IUIAutomation {
         internal static IUIAutomationElement Send;
         internal static IUIAutomationElement Editor=new IUIAutomationElement();
-        internal IUIAutomationElement ElementFromHandle(IntPtr h) { return Editor; }
+        internal static Action OnRead;
+        internal IUIAutomationElement ElementFromHandle(IntPtr h) {
+            if(OnRead!=null) OnRead();
+            return Editor;
+        }
         internal IUIAutomationElement ElementFromPoint(tagPOINT pt) { throw new Exception(); }
         internal IUIAutomationElement GetFocusedElement() { return Editor; }
         internal int CompareElements(IUIAutomationElement a,IUIAutomationElement b) { return a==b?1:0; }
@@ -62,7 +66,15 @@ internal static class Native {
     internal static bool Resume, Uncertain, Idle=true;
     internal static uint? InputTime() { return Stamp; }
     internal static bool Quiet() { return Idle; }
-    internal static bool Background(int pid) { return true; }
+    internal static bool InBackground=true;
+    internal static bool Background(int pid) { return InBackground; }
+    internal static IntPtr Foreground() { return (IntPtr)2; }
+    internal static IntPtr FocusHandle=(IntPtr)3;
+    internal static IntPtr KeyboardFocus() { return FocusHandle; }
+    internal static bool HasDesktop() { return true; }
+    internal static int ClientPid() { return 42; }
+    internal static bool? UIAccess(int pid) { return true; }
+    internal static void SetProcessDpiAwarenessContext(IntPtr context) {}
     internal static bool Submit(int pid,IntPtr h,uint? stamp) {
         if(++Posts!=1 || IUIAutomation.Editor.Value.CurrentValue!="fresh request")
             throw new Exception("Unexpected simulated submission");
@@ -105,6 +117,7 @@ internal static class EditorTests {
         } catch(InvalidOperationException) {}
         if(Native.Invocations!=1 || Native.Posts!=1 || Native.FocusCalls!=0)
             throw new Exception("Repeated uncertain invocation");
+        DiagnosticTests.Run();
         Console.WriteLine("idle_posts=1 background_invokes=1 background_focus=0 resumed_writes=0 uncertain_retries=0");
     }
 }

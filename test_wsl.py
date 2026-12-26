@@ -25,7 +25,7 @@ class WrapperTests(unittest.TestCase):
                 ['sh', wrapper, 'submit', '--stdin'], cwd=root, input=task,
                 env=dict(os.environ, PATH=folder + ':' + os.environ['PATH']))
             self.assertEqual(output, task)
-            for action in ('prepare', 'wait'):
+            for action in ('prepare', 'wait', 'diagnose', 'diagnose-write'):
                 output = subprocess.check_output(
                     ['sh', wrapper, action], cwd=root,
                     env=dict(os.environ, PATH=folder + ':' + os.environ['PATH']))
